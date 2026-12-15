@@ -15,6 +15,8 @@ const NOT_RUNNING: &str = "PCBCraft is not running: start it with `clatch run co
 const WAIT_SECONDS: u64 = 630;
 /// How long a save or open may take before the command gives up on watching it.
 const FILE_WAIT: Duration = Duration::from_secs(60);
+/// How long a request that needs a drawn frame waits for the window to draw one.
+const PAINT_WAIT: Duration = Duration::from_secs(5);
 
 /// The live connection to the open window.
 pub struct Window(Remote);
@@ -56,6 +58,24 @@ impl Window {
         self.0.execute(request).map(|(result, _)| result).map_err(|failure| explain(&failure))
     }
 
+    /// Run a command that needs the window to have drawn a frame: a view only knows its canvas
+    /// after its first paint, so it is retried for a few seconds. A window that never draws is
+    /// minimized, hidden or too small, and the refusal then says to bring it forward.
+    pub fn run_painted(&mut self, command: &str, params: Value) -> Result<Value, String> {
+        let started = Instant::now();
+        loop {
+            match self.run(command, params.clone()) {
+                Err(error) if needs_paint(&error) => {
+                    if started.elapsed() > PAINT_WAIT {
+                        return Err(format!("{error}: the window may be minimized, hidden or too small to draw; show it and retry"));
+                    }
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+                other => return other,
+            }
+        }
+    }
+
     /// Every command the window offers, described.
     pub fn commands(&mut self) -> Result<Vec<Value>, String> {
         let (commands, _) = self.0.command_catalog().map_err(|failure| explain(&failure))?;
@@ -80,6 +100,12 @@ impl Window {
     }
 }
 
+/// Whether a refusal only means the window has not drawn yet (a window the person hid says so in
+/// its own words and is not retried).
+fn needs_paint(error: &str) -> bool {
+    !error.contains("window_not_visible") && (error.contains("geometry is not ready") || error.contains("Select something in this view first"))
+}
+
 /// A refusal in the window's words, with its code and what holds the editor.
 fn explain(failure: &Failure) -> String {
     let mut text = format!("{} ({})", failure.message(), failure.code());
@@ -97,4 +123,17 @@ fn data_dir() -> Option<PathBuf> {
         let home = if cfg!(windows) { set("USERPROFILE") } else { set("HOME") };
         home.map(|home| home.join(".clatch").join("appdata").join(APP_ID))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::needs_paint;
+
+    #[test]
+    fn only_an_undrawn_window_is_waited_for() {
+        assert!(needs_paint("UI geometry is not ready; wait for a paint and retry (unavailable)"));
+        assert!(needs_paint("Select something in this view first (unavailable)"));
+        assert!(!needs_paint("No editor window is visible (unavailable) {\"blocker\":\"window_not_visible\"}"));
+        assert!(!needs_paint("a stale revision (conflict)"));
+    }
 }

@@ -323,7 +323,7 @@ pub fn show(mut args: Args) -> Result<String, String> {
         let symbols: Vec<Value> = wanted.iter().filter(|(other, _)| other["id"] == sheet["id"]).map(|(_, symbol)| symbol["id"].clone()).collect();
         window.run("view.select", json!({"view": view, "items": {"symbols": symbols, "wires": []}}))?;
     }
-    window.run("view.zoom_to_selection", json!({"view": view}))?;
+    window.run_painted("view.zoom_to_selection", json!({"view": view}))?;
     Ok(format!("showing {} on the {workspace}", references.join(", ")))
 }
 
@@ -334,7 +334,7 @@ pub fn look(mut args: Args) -> Result<String, String> {
     let mut window = Window::connect()?;
     let editor = window.editor()?;
     let main = list(&editor["windows"]).find(|window| window["main"] == true).map_or_else(|| json!(0), |window| window["id"].clone());
-    let mut result = window.run("ui.screenshot", json!({"window": main, "max_side": 1600}))?;
+    let mut result = window.run_painted("ui.screenshot", json!({"window": main, "max_side": 1600}))?;
     write_picture(&result["png_base64"].take(), out.as_deref())
 }
 
