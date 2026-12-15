@@ -1,0 +1,1026 @@
+//! Active-layer drawing gestures. Previews are view-local; every completed edit is an engine command.
+use crate::{
+    canvas_camera::Camera,
+    editor_view::ViewInput,
+    path_edit::{Canvas, Drag, Handle, Path, Snap, VertexAction},
+};
+use egui::{PointerButton, Pos2, Rect, Response, Ui};
+use pcbcraft_engine::{
+    board::{
+        drawing::{
+            Drawing,
+            code::{Code, Rect as CodeSquare},
+        },
+        setup::LayerPurpose,
+        view::BoardView,
+    },
+    schematic::Point,
+};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Lines and rectangle outlines use the active layer. A code carries its own silkscreen layer. Copper becomes conductive segments;
+/// technical layers retain independently editable graphics with physical stroke widths.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Tool {
+    Lines,
+    Rectangle,
+    /// Waiting for the click that places a prepared QR code.
+    Code,
+}
+
+#[derive(Clone, Debug)]
+struct Draft {
+    source: ViewInput,
+    layer: String,
+    points: Vec<Point>,
+}
+
+#[derive(Clone, Debug)]
+struct Edit {
+    source: ViewInput,
+    drawing: Drawing,
+    drag: Drag,
+    held: bool,
+}
+
+/// A context action bound to the view and geometry that were under the pointer when it opened.
+#[derive(Debug)]
+pub(super) struct VertexMenu {
+    source: ViewInput,
+    zone: bool,
+    drawing: Drawing,
+    action: VertexAction,
+}
+
+impl VertexMenu {
+    /// Append the vertex action to the shared canvas context menu if its selection is current.
+    pub(super) fn show(&self, ui: &mut Ui, source: ViewInput, state: &State, hidden: &BTreeSet<String>, selectable: bool) -> Option<Command> {
+        if self.source != source
+            || !selectable
+            || state.selected.as_deref() != Some(self.drawing.id.to_string().as_str())
+            || hidden.contains(&self.drawing.layer.to_string())
+        {
+            return None;
+        }
+        let mut drawing = self.drawing.clone();
+        drawing.points = self.action.show(ui)?;
+        Some(update_path(source, self.zone, &drawing))
+    }
+
+    pub(super) fn zone(&self) -> bool {
+        self.zone
+    }
+
+    /// Append corner-chamfer menu entries for a non-zone outline drawing when its selection is current.
+    pub(super) fn show_chamfer(
+        &self,
+        ui: &mut Ui,
+        source: ViewInput,
+        state: &State,
+        hidden: &BTreeSet<String>,
+        selectable: bool,
+    ) -> Option<crate::board_outline_corners::OpenRequest> {
+        if self.zone
+            || self.source != source
+            || !selectable
+            || self.drawing.is_anchored()
+            || state.selected.as_deref() != Some(self.drawing.id.to_string().as_str())
+            || hidden.contains(&self.drawing.layer.to_string())
+        {
+            return None;
+        }
+        use pcbcraft_chrome::{menu::MenuItem, workspace::ToolIcon};
+        if let Some(vertex) = self.action.vertex() {
+            if MenuItem::new("Chamfer corner…").tool_icon(ToolIcon::Chamfer).show(ui) {
+                return Some(crate::board_outline_corners::OpenRequest { source, drawing: self.drawing.id, corners: Some(vec![vertex]) });
+            }
+            if MenuItem::new("Chamfer all corners…").tool_icon(ToolIcon::Chamfer).show(ui) {
+                return Some(crate::board_outline_corners::OpenRequest { source, drawing: self.drawing.id, corners: None });
+            }
+        } else if MenuItem::new("Chamfer corners…").tool_icon(ToolIcon::Chamfer).show(ui) {
+            return Some(crate::board_outline_corners::OpenRequest { source, drawing: self.drawing.id, corners: None });
+        }
+        None
+    }
+}
+
+/// Independent selection/tool/gesture state for one board view, never stored in project files.
+#[derive(Debug, Default)]
+pub(super) struct State {
+    pub(super) zone: bool,
+    pub(super) zone_choices: Option<(pcbcraft_engine::board::view::BoardTarget, u64, Vec<crate::board_net_choice::NetChoice>)>,
+    pub(super) zone_target: Option<pcbcraft_engine::nets::ClassTarget>,
+    /// A chosen net owns its revision before the first point, and between repeated creations.
+    pub(super) zone_source: Option<ViewInput>,
+    pub(super) tool: Option<Tool>,
+    pub(super) selected: Option<String>,
+    selected_many: BTreeSet<uuid::Uuid>,
+    pub(super) delete_requested: bool,
+    pub(super) finish_requested: bool,
+    pub(super) backspace_requested: bool,
+    draft: Option<Draft>,
+    edit: Option<Edit>,
+    layer: Option<String>,
+    /// A press owns its original revision even before movement crosses the drag threshold.
+    press: Option<ViewInput>,
+    blocked_press: bool,
+    /// Geometry submitted this frame, painted until the next pass sees the engine's result.
+    committed: Option<Drawing>,
+    filled_meshes: BTreeMap<uuid::Uuid, FilledMesh>,
+    /// The prepared code while [`Tool::Code`] is armed.
+    code: Option<crate::board_code::Placement>,
+    /// Each code's printed squares around its centre, so ordinary redraws do not encode again.
+    /// The nil ID holds the code being placed.
+    code_inks: BTreeMap<uuid::Uuid, (Code, Vec<CodeSquare>)>,
+}
+
+/// Cache the model-space triangulation so ordinary redraws only project vertices.
+#[derive(Debug)]
+struct FilledMesh {
+    points: Vec<Point>,
+    faces: Vec<[u32; 3]>,
+}
+
+/// A captured document transaction is dispatched only after the canvas releases its borrows.
+pub(super) struct Command {
+    pub(super) source: ViewInput,
+    pub(super) id: &'static str,
+    pub(super) params: Value,
+    /// Keep the original gesture until the engine accepts its creation transaction.
+    retry: Option<Draft>,
+}
+
+impl Command {
+    /// Capture a canvas transaction without attaching a drawing creation gesture.
+    pub(super) fn new(source: ViewInput, id: &'static str, params: Value) -> Self {
+        Self { source, id, params, retry: None }
+    }
+
+    /// Restore a rejected creation gesture after dispatch. Editing/deletion commands have no
+    /// creation draft; callers validate captured view authority before applying the command.
+    pub(super) fn restore_rejected(self, state: &mut State) {
+        if let Some(draft) = self.retry {
+            state.draft = Some(draft);
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Interaction {
+    pub(super) consumed: bool,
+    pub(super) command: Option<Command>,
+}
+
+impl State {
+    /// Project the selected authored category into the shared outline gesture geometry. A zone
+    /// on several copper layers is drawn, picked and coloured on its first layer in stack order
+    /// that is not in `hidden`, or on its first layer in stack order when every one is hidden, so callers that
+    /// skip hidden layers skip only a zone whose layers are all hidden.
+    fn geometry(&self, view: BoardView<'_>, hidden: &BTreeSet<String>) -> Vec<Drawing> {
+        if self.zone {
+            // The layer catalog is in UUID order; the copper stack gives top-to-bottom order.
+            let stack: Vec<_> = view.setup().map(|setup| setup.copper_stack().map(|copper| copper.layer).collect()).unwrap_or_default();
+            view.zones()
+                .iter()
+                .map(|z| {
+                    let mut layers = stack.iter().copied().filter(|layer| z.on_layer(*layer));
+                    let layer = layers
+                        .clone()
+                        .find(|layer| !hidden.contains(&layer.to_string()))
+                        .or_else(|| layers.next())
+                        .or_else(|| z.layers.first().copied())
+                        .unwrap_or_default();
+                    Drawing {
+                        id: z.id,
+                        layer,
+                        points: z.points.clone(),
+                        closed: true,
+                        filled: false,
+                        stroke_nm: None,
+                        arcs: Vec::new(),
+                        text: None,
+                        code: None,
+                    }
+                })
+                .collect()
+        } else {
+            view.drawings()
+        }
+    }
+
+    /// Read explicit graphic selections, including older single-item callers.
+    pub(super) fn selection(&self) -> BTreeSet<uuid::Uuid> {
+        self.selected_many.iter().copied().chain(self.selected.as_ref().and_then(|id| id.parse().ok())).collect()
+    }
+    /// Whether [`Self::selection`] would hold anything, without building it.
+    pub(super) fn any_selected(&self) -> bool {
+        !self.selected_many.is_empty() || self.selected.as_ref().is_some_and(|id| id.parse::<uuid::Uuid>().is_ok())
+    }
+    /// Replace all drawing editing targets; a single target also enables its existing inspector.
+    pub(super) fn select_many(&mut self, selected: BTreeSet<uuid::Uuid>) {
+        self.selected = if selected.len() == 1 { selected.first().map(ToString::to_string) } else { None };
+        self.selected_many = selected;
+    }
+    /// A click or competing category replaces a previous group rather than leaving hidden targets.
+    pub(super) fn select(&mut self, selected: Option<String>) {
+        self.selected_many.clear();
+        self.selected = selected;
+    }
+
+    /// Arm a tool with no authored changes; the first canvas click captures its revision and layer.
+    pub(super) fn start(&mut self, tool: Tool, layer: Option<String>) {
+        self.cancel();
+        self.tool = Some(tool);
+        self.select(None);
+        self.layer = layer;
+    }
+    /// Arm the placement of a prepared code. `active` is the view's active layer, which stays
+    /// the authority for cancelling although the code goes on its own layer.
+    pub(super) fn start_code(&mut self, placement: crate::board_code::Placement, active: Option<String>) {
+        self.start(Tool::Code, active);
+        self.code = Some(placement);
+    }
+    /// Turn the code being placed counter-clockwise by a multiple of 90 degrees on the board.
+    /// Returns whether one is being placed, so the caller leaves everything else unturned.
+    pub(super) fn rotate_code(&mut self, degrees: u16) -> bool {
+        let Some(placement) = self.code.as_mut().filter(|_| self.tool == Some(Tool::Code)) else { return false };
+        placement.code.rotation_deg = (placement.code.rotation_deg + degrees) % 360;
+        true
+    }
+    /// Drop all drawing gestures when focus, workspace, layer or project authority changes.
+    pub(super) fn cancel(&mut self) {
+        self.zone_source = None;
+        self.tool = None;
+        self.code = None;
+        self.press = None;
+        self.blocked_press = false;
+        self.draft = None;
+        self.edit = None;
+        self.delete_requested = false;
+        self.finish_requested = false;
+        self.backspace_requested = false;
+    }
+    /// Escape cancels unfinished geometry first, then exits a tool, then clears a drawing selection.
+    pub(super) fn escape(&mut self) -> bool {
+        if self.draft.take().is_some() || self.edit.take().is_some() {
+            return true;
+        }
+        if self.tool.take().is_some() {
+            // The prepared code belongs to the tool; keeping it would go on showing its preview.
+            self.code = None;
+            return true;
+        }
+        let had = !self.selection().is_empty();
+        self.select(None);
+        had
+    }
+    /// Return edit or armed-net authority so even a tool without points rejects stale input.
+    pub(super) fn source(&self) -> Option<ViewInput> {
+        self.draft
+            .as_ref()
+            .map(|draft| draft.source)
+            .or_else(|| self.edit.as_ref().map(|edit| edit.source))
+            .or(self.tool.and(self.zone_source))
+            .or(self.code.as_ref().map(|placement| placement.source))
+    }
+}
+
+/// Whether the active layer exists and is visible. Copper uses validated conductive paths.
+pub(super) fn can_draw(view: BoardView<'_>, active: Option<&str>, hidden: &BTreeSet<String>) -> bool {
+    view.layers().iter().any(|layer| active == Some(layer.id.to_string().as_str()) && !hidden.contains(&layer.id.to_string()))
+}
+
+/// The board adapter passes geometry and width, leaving document records in the board editor.
+fn path(drawing: &Drawing) -> Path<'_> {
+    Path { points: &drawing.points, closed: drawing.closed, stroke_nm: drawing.stroke_nm }
+}
+
+/// Pick resolved physical text ink or the authored non-text edge in this board context.
+fn hit(pointer: Pos2, camera: &Camera, rect: Rect, view: BoardView<'_>, drawing: &Drawing) -> bool {
+    let canvas = Canvas { camera, rect };
+    if drawing.text.is_some() {
+        return view
+            .drawing_text_paths(drawing)
+            .iter()
+            .any(|points| canvas.hit_edge(pointer, Path { points, closed: points.len() == 1, stroke_nm: drawing.stroke_nm }));
+    }
+    if drawing.code.is_some() {
+        return view
+            .resolved_drawing(drawing)
+            .code_bounds()
+            .is_some_and(|area| canvas.hit_body(pointer, Path { points: &area.corners(), closed: true, stroke_nm: None }));
+    }
+    canvas.hit_edge(pointer, path(drawing)) || (drawing.filled && canvas.hit_body(pointer, path(drawing)))
+}
+
+/// Prefer selected handles, then another edge. A selected closed path can be moved by its
+/// interior when no edge is hit. Open-path edge drags continue to translate the whole path.
+/// Prefer selected handles, then visible drawing ink, using the same resolved text as paint.
+fn drag_target<'a>(
+    pointer: Pos2,
+    camera: &Camera,
+    rect: Rect,
+    view: BoardView<'_>,
+    selected: Option<&'a Drawing>,
+    drawings: &'a [Drawing],
+) -> Option<(&'a Drawing, Option<Handle>)> {
+    let canvas = Canvas { camera, rect };
+    let handle = |drawing: &'a Drawing| {
+        if drawing.is_anchored() {
+            return hit(pointer, camera, rect, view, drawing).then_some((drawing, None));
+        }
+        let handle = canvas.handle(pointer, path(drawing))?;
+        Some((drawing, drawing.arcs.is_empty().then_some(handle)))
+    };
+    selected
+        .and_then(handle)
+        .or_else(|| drawings.iter().rev().find_map(handle))
+        .or_else(|| selected.filter(|drawing| canvas.hit_body(pointer, path(drawing))).map(|drawing| (drawing, None)))
+}
+
+/// Describe an insertion or removal on the selected path. The cursor position is captured
+/// with the candidate so moving into the popup cannot change the addressed edge.
+pub(super) fn vertex_menu(
+    state: &State,
+    view: BoardView<'_>,
+    hidden: &BTreeSet<String>,
+    pointer: Pos2,
+    camera: &Camera,
+    rect: Rect,
+    source: ViewInput,
+) -> Option<VertexMenu> {
+    let drawing = state.geometry(view, hidden).into_iter().find(|drawing| {
+        !drawing.is_anchored()
+            && drawing.arcs.is_empty()
+            && state.selected.as_deref() == Some(drawing.id.to_string().as_str())
+            && !hidden.contains(&drawing.layer.to_string())
+    })?;
+    let action = VertexAction::at(Canvas { camera, rect }, pointer, path(&drawing), pcbcraft_engine::board::zones::MAX_POINTS, |points| {
+        !state.zone || pcbcraft_engine::board::zones::validate_outline(points).is_ok()
+    })?;
+    Some(VertexMenu { source, zone: state.zone, drawing, action })
+}
+
+/// Use one placement rule for the provisional segment and its eventual click.
+fn draft_snap(pointer: Pos2, camera: &Camera, rect: Rect, drawings: &[Drawing], state: &State, bypass: bool) -> Snap {
+    let canvas = Canvas { camera, rect };
+    let contact = canvas.nearby_vertex(pointer, drawings.iter().flat_map(|drawing| drawing.points.iter().copied()));
+    let previous = state.draft.as_ref().and_then(|draft| draft.points.last().copied()).filter(|_| state.tool == Some(Tool::Lines));
+    canvas.snap(pointer, previous, contact, bypass)
+}
+
+/// Gather selectable edges for overlap cycling with the same hit tolerance as a click.
+pub(super) fn edge_choices(
+    state: &State,
+    view: BoardView<'_>,
+    hidden: &BTreeSet<String>,
+    pointer: Pos2,
+    camera: &Camera,
+    rect: Rect,
+) -> impl Iterator<Item = uuid::Uuid> {
+    state
+        .geometry(view, hidden)
+        .into_iter()
+        .rev()
+        .filter(move |drawing| !hidden.contains(&drawing.layer.to_string()) && hit(pointer, camera, rect, view, drawing))
+        .map(|drawing| drawing.id)
+}
+
+/// Construct a rectangle from two clicked opposite corners, preserving arbitrary draw direction.
+fn rectangle(a: Point, b: Point) -> Option<Vec<Point>> {
+    (a.x_nm != b.x_nm && a.y_nm != b.y_nm).then(|| vec![a, Point { x_nm: b.x_nm, y_nm: a.y_nm }, b, Point { x_nm: a.x_nm, y_nm: b.y_nm }])
+}
+
+/// Emit one create/update transaction; clicking an open path's first vertex makes closure explicit.
+fn command(source: ViewInput, id: &'static str, mut params: Value) -> Command {
+    params["expected_revision"] = json!(source.revision);
+    Command::new(source, id, params)
+}
+
+/// Replace existing authored geometry through the same transaction used by command clients.
+fn update_path(source: ViewInput, zone: bool, drawing: &Drawing) -> Command {
+    if zone {
+        command(source, pcbcraft_engine::board::zones::SET_ZONE, json!({"zone":drawing.id,"points":drawing.points}))
+    } else {
+        let mut params = json!({"drawing":drawing.id,"points":drawing.points,"closed":drawing.closed});
+        if !drawing.arcs.is_empty() {
+            params["arcs"] = json!(drawing.arcs);
+        }
+        command(source, pcbcraft_engine::SET_DRAWING, params)
+    }
+}
+
+/// Choose the existing typed command for the active material. Copper paths become atomic
+/// track segments, including closure; other layers retain a graphic with its physical stroke.
+/// Zones instead create nonconductive intent with their captured net target. An over-limit
+/// copper closure or incomplete zone returns None so the editable draft is retained.
+fn create_path(
+    source: ViewInput,
+    view: BoardView<'_>,
+    layer: &str,
+    points: &[Point],
+    closed: bool,
+    width_nm: i64,
+    target: Option<&pcbcraft_engine::nets::ClassTarget>,
+) -> Option<Command> {
+    if let Some(target) = target {
+        if !closed || points.len() < 3 {
+            return None;
+        }
+        return Some(command(source, pcbcraft_engine::board::zones::ADD_ZONE, json!({"layer":layer,"points":points,"target":target})));
+    }
+    if view.layers().iter().any(|record| record.id.to_string() == layer && record.purpose == LayerPurpose::Copper) {
+        if points.len() + usize::from(closed) > pcbcraft_engine::board::track::MAX_PATH_POINTS {
+            return None;
+        }
+        let mut path = points.to_vec();
+        if closed && let Some(first) = points.first() {
+            path.push(*first);
+        }
+        Some(command(source, pcbcraft_engine::ADD_TRACKS, json!({"layer":layer,"points":path,"width_nm":width_nm})))
+    } else {
+        Some(command(source, pcbcraft_engine::ADD_DRAWING, json!({"layer":layer,"points":points,"closed":closed,"stroke_nm":width_nm})))
+    }
+}
+
+/// Route canvas-only drawing/selection/vertex and whole-graphic movement. Release over chrome,
+/// right-click, stale input or a hidden/changed layer cannot commit an unfinished edit.
+/// `selectable` gates existing graphics; explicitly chosen creation tools remain available.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn interact(
+    ui: &mut Ui,
+    response: &Response,
+    camera: &Camera,
+    view: BoardView<'_>,
+    state: &mut State,
+    width_nm: i64,
+    active: Option<&str>,
+    hidden: &BTreeSet<String>,
+    source: Option<ViewInput>,
+    enabled: bool,
+    move_requested: bool,
+    selectable: bool,
+) -> Interaction {
+    let mut out = Interaction::default();
+    state.committed = None;
+    let rect = response.rect;
+    let all = state.geometry(view, hidden);
+    let drawings: Vec<_> = all.into_iter().filter(|drawing| !hidden.contains(&drawing.layer.to_string())).collect();
+    if state.selected.as_ref().is_some_and(|id| !drawings.iter().any(|drawing| drawing.id.to_string() == *id)) {
+        state.select(None);
+    }
+    if !state.selected_many.is_empty() {
+        state.selected_many.retain(|id| drawings.iter().any(|drawing| drawing.id == *id));
+        state.selected = if state.selected_many.len() == 1 { state.selected_many.first().map(ToString::to_string) } else { None };
+    }
+    if state.edit.as_ref().is_some_and(|edit| hidden.contains(&edit.drawing.layer.to_string())) {
+        state.cancel();
+    }
+    let primary_down = ui.input(|input| input.pointer.primary_down());
+    if state.blocked_press {
+        state.blocked_press = primary_down;
+        out.consumed = true;
+        return out;
+    }
+    let stale = state.source().or(state.press).is_some_and(|old| Some(old) != source);
+    if stale {
+        state.cancel();
+        state.layer = active.map(str::to_owned);
+        state.blocked_press = primary_down;
+        out.consumed = true;
+        return out;
+    }
+    if !enabled || state.layer.as_deref() != active {
+        state.cancel();
+        state.layer = active.map(str::to_owned);
+    }
+    let Some(source) = source.filter(|_| enabled) else { return out };
+    let selected = drawings.iter().find(|drawing| state.selected.as_ref() == Some(&drawing.id.to_string()));
+    if response.contains_pointer()
+        && ui.input(|input| input.pointer.primary_pressed())
+        && (state.tool.is_some()
+            || selectable
+                && ui
+                    .input(|input| input.pointer.press_origin())
+                    .is_some_and(|at| drag_target(at, camera, rect, view, selected, &drawings).is_some()))
+    {
+        state.press = Some(source);
+    }
+    if ui.input(|input| input.pointer.primary_released()) {
+        state.press = None;
+    }
+
+    if crate::board_canvas::secondary_pressed_here(response) && (state.tool.is_some() || state.edit.is_some()) {
+        state.escape();
+        out.consumed = true;
+        return out;
+    }
+    if std::mem::take(&mut state.delete_requested)
+        && let Some(drawing) = selected
+    {
+        out.command = Some(if state.zone {
+            command(source, pcbcraft_engine::board::zones::DELETE_ZONES, json!({"zones":[drawing.id]}))
+        } else {
+            command(source, pcbcraft_engine::DELETE_DRAWING, json!({"drawing":drawing.id}))
+        });
+        out.consumed = true;
+        return out;
+    }
+    let pointer = ui.input(|input| input.pointer.hover_pos());
+    if let Some(placement) = state.code.clone().filter(|_| state.tool == Some(Tool::Code)) {
+        out.consumed = true;
+        if let Some(pointer) = pointer.filter(|point| rect.contains(*point) && response.clicked()) {
+            let at = draft_snap(pointer, camera, rect, &drawings, state, ui.input(|input| input.modifiers.alt)).point;
+            let params = json!({"layer":placement.layer,"points":[at],"closed":false,"code":placement.code});
+            out.command = Some(command(placement.source, pcbcraft_engine::ADD_DRAWING, params));
+            state.cancel();
+        }
+        return out;
+    }
+    if let Some(tool) = state.tool {
+        out.consumed = true;
+        if !can_draw(view, active, hidden)
+            || (state.zone
+                && !view.layers().iter().any(|layer| Some(layer.id.to_string()).as_deref() == active && layer.purpose == LayerPurpose::Copper))
+        {
+            state.cancel();
+            return out;
+        }
+        if tool == Tool::Lines
+            && std::mem::take(&mut state.backspace_requested)
+            && let Some(draft) = &mut state.draft
+        {
+            draft.points.pop();
+            if draft.points.is_empty() {
+                state.draft = None;
+            }
+        }
+        if std::mem::take(&mut state.finish_requested) {
+            if let Some(draft) = state.draft.as_ref().filter(|draft| draft.points.len() >= 2) {
+                out.command = create_path(draft.source, view, &draft.layer, &draft.points, state.zone, width_nm, state.zone_target.as_ref());
+                if let Some(command) = &mut out.command {
+                    command.retry = state.draft.take();
+                }
+            }
+            return out;
+        }
+        let Some(pointer) = pointer.filter(|point| rect.contains(*point)) else { return out };
+        let at = draft_snap(pointer, camera, rect, &drawings, state, ui.input(|input| input.modifiers.alt)).point;
+        if response.clicked() {
+            if let Some(draft) = &mut state.draft {
+                if tool == Tool::Rectangle {
+                    if let Some(points) = rectangle(draft.points[0], at) {
+                        out.command = create_path(draft.source, view, &draft.layer, &points, true, width_nm, state.zone_target.as_ref());
+                        if let Some(command) = &mut out.command {
+                            command.retry = state.draft.take();
+                        }
+                    }
+                } else {
+                    let close = draft.points.len() >= 3 && camera.screen(draft.points[0], rect).distance(pointer) <= 8.;
+                    if !close && draft.points.last() != Some(&at) && draft.points.len() < 256 {
+                        draft.points.push(at);
+                    }
+                    if (close || response.double_clicked()) && draft.points.len() >= 2 {
+                        out.command =
+                            create_path(draft.source, view, &draft.layer, &draft.points, close || state.zone, width_nm, state.zone_target.as_ref());
+                        if let Some(command) = &mut out.command {
+                            command.retry = state.draft.take();
+                        }
+                    }
+                }
+            } else if response.clicked() {
+                state.draft = Some(Draft { source, layer: active.unwrap_or_default().to_owned(), points: vec![at] });
+            }
+        }
+        return out;
+    }
+    if !selectable {
+        return out;
+    }
+    let modifiers = ui.input(|input| input.modifiers);
+    let extend = modifiers.shift || modifiers.ctrl || modifiers.command;
+    if state.edit.is_none() && ((!extend && response.drag_started_by(PointerButton::Primary)) || (move_requested && selected.is_some())) {
+        let origin = if move_requested {
+            pointer
+                .filter(|point| rect.contains(*point))
+                .or_else(|| selected.and_then(|drawing| drawing.points.first()).map(|point| camera.screen(*point, rect)))
+        } else {
+            ui.input(|input| input.pointer.press_origin())
+        };
+        if let Some(origin) = origin
+            && let Some((drawing, handle)) =
+                if move_requested { selected.map(|drawing| (drawing, None)) } else { drag_target(origin, camera, rect, view, selected, &drawings) }
+        {
+            state.select(Some(drawing.id.to_string()));
+            state.edit = Some(Edit {
+                source,
+                drawing: drawing.clone(),
+                drag: Drag::new(Canvas { camera, rect }, path(drawing), origin, handle),
+                held: !move_requested,
+            });
+        }
+    }
+    if let Some(edit) = &mut state.edit {
+        out.consumed = true;
+        if let Some(pointer) = pointer {
+            let canvas = Canvas { camera, rect };
+            let external = drawings.iter().filter(|drawing| drawing.id != edit.drawing.id).flat_map(|drawing| drawing.points.iter().copied());
+            edit.drag.update(canvas, pointer, external, modifiers.alt);
+        }
+        let completed = if edit.held { response.drag_stopped_by(PointerButton::Primary) } else { response.clicked() && !move_requested };
+        if completed {
+            if response.contains_pointer() {
+                let mut candidate = edit.drawing.clone();
+                if !candidate.arcs.is_empty()
+                    && let Some((from, to)) = candidate.points.first().zip(edit.drag.points.first())
+                {
+                    let (dx, dy) = (to.x_nm - from.x_nm, to.y_nm - from.y_nm);
+                    for arc in &mut candidate.arcs {
+                        arc.center.x_nm = arc.center.x_nm.saturating_add(dx);
+                        arc.center.y_nm = arc.center.y_nm.saturating_add(dy);
+                    }
+                }
+                candidate.points.clone_from(&edit.drag.points);
+                if candidate.arcs.is_empty() && !candidate.closed && candidate.points.len() > 3 && candidate.points.first() == candidate.points.last()
+                {
+                    candidate.points.pop();
+                    candidate.closed = true;
+                }
+                out.command = Some(update_path(edit.source, state.zone, &candidate));
+                state.committed = Some(candidate);
+            }
+            state.edit = None;
+        } else if edit.held && !ui.input(|input| input.pointer.primary_down()) {
+            state.edit = None;
+        }
+    } else if response.clicked() {
+        let selected =
+            pointer.and_then(|pointer| drawings.iter().rev().find(|drawing| hit(pointer, camera, rect, view, drawing))).map(|drawing| drawing.id);
+        if extend {
+            if let Some(id) = selected {
+                let mut selection = state.selection();
+                if !(modifiers.ctrl || modifiers.command) || !selection.remove(&id) {
+                    selection.insert(id);
+                }
+                state.select_many(selection);
+            }
+        } else {
+            state.select(selected.map(|id| id.to_string()));
+        }
+        out.consumed = selected.is_some();
+    }
+    out
+}
+
+/// Paint one code around `centre`, encoding it again only when its settings changed.
+#[allow(clippy::too_many_arguments)]
+fn paint_code(
+    painter: &egui::Painter,
+    rect: Rect,
+    camera: &Camera,
+    inks: &mut BTreeMap<uuid::Uuid, (Code, Vec<CodeSquare>)>,
+    id: uuid::Uuid,
+    code: &Code,
+    centre: Point,
+    color: egui::Color32,
+) {
+    let cached = inks.entry(id).or_insert_with(|| (code.clone(), code.ink(Point { x_nm: 0, y_nm: 0 })));
+    if cached.0 != *code {
+        *cached = (code.clone(), code.ink(Point { x_nm: 0, y_nm: 0 }));
+    }
+    crate::board_code::paint(painter, &cached.1, color, |at| camera.screen(Point { x_nm: centre.x_nm + at.x_nm, y_nm: centre.y_nm + at.y_nm }, rect));
+}
+
+/// Paint only visible layer graphics and disposable previews; selected vertices are handles,
+/// not copper pads or electrical edit selections. Physical widths scale with the camera;
+/// legacy hairlines retain their original presentation.
+/// With `dimensions`, a single selected closed non-zone drawing also shows its width, height and
+/// edge lengths in that unit, following an in-progress drag.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn paint(
+    painter: &egui::Painter,
+    rect: Rect,
+    camera: &Camera,
+    view: BoardView<'_>,
+    state: &mut State,
+    width_nm: i64,
+    hidden: &BTreeSet<String>,
+    appearance: &crate::board_appearance::Appearance,
+    palette: Option<&std::collections::BTreeMap<uuid::Uuid, egui::Color32>>,
+    dimensions: Option<pcbcraft_chrome::units::Unit>,
+) {
+    let layers = view.layers();
+    let mut visible_fills = BTreeSet::new();
+    let mut visible_codes = BTreeSet::new();
+    let mut dimensioned = None;
+    for mut drawing in state.geometry(view, hidden).into_iter().filter(|drawing| !hidden.contains(&drawing.layer.to_string())) {
+        if let Some(edit) = state.edit.as_ref().filter(|edit| edit.drawing.id == drawing.id) {
+            drawing.points.clone_from(&edit.drag.points);
+        } else if let Some(committed) = state.committed.as_ref().filter(|committed| committed.id == drawing.id) {
+            drawing = committed.clone();
+        }
+        let selected = state.selected.as_ref() == Some(&drawing.id.to_string()) || state.selected_many.contains(&drawing.id);
+        if dimensions.is_some() && !state.zone && drawing.closed && !drawing.is_anchored() && state.selected.as_ref() == Some(&drawing.id.to_string())
+        {
+            dimensioned = Some(drawing.clone());
+        }
+        let net_color = palette.and_then(|palette| {
+            let zone = view.zones().iter().find(|zone| zone.id == drawing.id)?;
+            (view.zone_net_state(zone.net) == "active").then(|| palette.get(&zone.net)).flatten().copied()
+        });
+        let color = net_color.unwrap_or_else(|| {
+            layers
+                .iter()
+                .find(|layer| layer.id == drawing.layer)
+                .map_or(pcbcraft_chrome::canvas_scheme::active().text, |layer| appearance.color(view, layer))
+        });
+        if let Some(width) = drawing.stroke_nm.filter(|_| drawing.text.is_some()) {
+            let width = width as f32 * camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32;
+            let color = if selected { pcbcraft_chrome::canvas_scheme::active().selection } else { color };
+            for path in view.drawing_text_paths(&drawing) {
+                let mut screen = path.into_iter().map(|point| camera.screen(point, rect));
+                if let Some(mut previous) = screen.next() {
+                    let mut segments = screen.peekable();
+                    if segments.peek().is_none() {
+                        pcbcraft_chrome::board::track(painter, [previous; 2], width, color, false, false);
+                    }
+                    for next in segments {
+                        pcbcraft_chrome::board::track(painter, [previous, next], width, color, false, false);
+                        previous = next;
+                    }
+                }
+            }
+            continue;
+        }
+        if let (Some(code), Some(&centre)) = (&drawing.code, drawing.points.first()) {
+            visible_codes.insert(drawing.id);
+            let code = view.resolved_code(code, Some(centre));
+            let color = if selected { pcbcraft_chrome::canvas_scheme::active().selection } else { color };
+            paint_code(painter, rect, camera, &mut state.code_inks, drawing.id, &code, centre, color);
+            continue;
+        }
+        if let Some((center, radius)) = pcbcraft_engine::board::circular_guide::drawing_geometry(&drawing) {
+            let scale = camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32;
+            let color = if selected { pcbcraft_chrome::canvas_scheme::active().selection } else { color };
+            painter.circle_stroke(
+                camera.screen(center, rect),
+                radius as f32 * scale,
+                egui::Stroke::new(drawing.stroke_nm.map_or(1., |w| w as f32 * scale).max(1.), color),
+            );
+            continue;
+        }
+        let screen: Vec<_> = drawing.points.iter().map(|point| camera.screen(*point, rect)).collect();
+        if state.zone {
+            let holes: Vec<Vec<_>> = view
+                .zones()
+                .iter()
+                .find(|zone| zone.id == drawing.id)
+                .into_iter()
+                .flat_map(|zone| &zone.holes)
+                .map(|ring| ring.iter().map(|p| camera.screen(*p, rect)).collect())
+                .collect();
+            pcbcraft_chrome::board::zone_hatch_with_holes(painter, &screen, &holes, color);
+            for ring in holes {
+                pcbcraft_chrome::board::drawing(painter, ring, true, None, selected, false, color);
+            }
+        }
+        let stroke = drawing.stroke_nm.map(|width| width as f32 * camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32);
+        let mut filled = false;
+        if drawing.filled {
+            visible_fills.insert(drawing.id);
+            let bounds = Rect::from_points(&screen);
+            if rect.intersects(bounds) {
+                use pcbcraft_geometry::substrate::{BoardPoint, polygon_triangles};
+                let cache = state.filled_meshes.entry(drawing.id).or_insert_with(|| FilledMesh { points: Vec::new(), faces: Vec::new() });
+                if cache.points != drawing.points {
+                    let points: Vec<_> = drawing.points.iter().map(|point| BoardPoint([point.x_nm, point.y_nm])).collect();
+                    cache.faces = polygon_triangles(&points).unwrap_or_default();
+                    cache.points.clone_from(&drawing.points);
+                }
+                if !cache.faces.is_empty() {
+                    let color = pcbcraft_chrome::board::copper_emphasis(color, selected.then_some(true));
+                    let mut mesh = egui::Mesh::default();
+                    for &point in &screen {
+                        mesh.colored_vertex(point, color);
+                    }
+                    mesh.indices = cache.faces.iter().flatten().copied().collect();
+                    painter.add(egui::Shape::mesh(mesh));
+                    filled = true;
+                }
+            } else if !stroke.is_some_and(|width| rect.intersects(bounds.expand(width.max(1.) / 2. + 2.))) {
+                continue;
+            }
+        }
+        if !filled || stroke.is_some() {
+            pcbcraft_chrome::board::drawing(painter, screen, drawing.closed, stroke, selected, false, color);
+        } else if selected {
+            pcbcraft_chrome::board::drawing_vertices(painter, &screen, drawing.closed);
+        }
+    }
+    state.filled_meshes.retain(|id, _| visible_fills.contains(id));
+    if let Some(placement) = &state.code
+        && let Some(pointer) = painter.ctx().input(|input| input.pointer.hover_pos()).filter(|pointer| rect.contains(*pointer))
+    {
+        visible_codes.insert(uuid::Uuid::nil());
+        let visible: Vec<_> = state.geometry(view, hidden).into_iter().filter(|drawing| !hidden.contains(&drawing.layer.to_string())).collect();
+        let snap = draft_snap(pointer, camera, rect, &visible, state, painter.ctx().input(|input| input.modifiers.alt));
+        let color = layers
+            .iter()
+            .find(|layer| layer.id == placement.layer)
+            .map_or(pcbcraft_chrome::canvas_scheme::active().text, |layer| appearance.color(view, layer));
+        let code = view.resolved_code(&placement.code, Some(snap.point));
+        paint_code(painter, rect, camera, &mut state.code_inks, uuid::Uuid::nil(), &code, snap.point, color.gamma_multiply(0.7));
+        (Canvas { camera, rect }).paint_guides(painter, snap);
+    }
+    state.code_inks.retain(|id, _| visible_codes.contains(id));
+    if let (Some(drawing), Some(unit)) = (&dimensioned, dimensions) {
+        crate::board_outline_dimensions::paint(painter, rect, camera, drawing, unit);
+    }
+    if let Some(snap) = state.edit.as_ref().and_then(|edit| edit.drag.alignment) {
+        (Canvas { camera, rect }).paint_guides(painter, snap);
+    }
+    if let Some(draft) = &state.draft
+        && let Some(pointer) = painter.ctx().input(|input| input.pointer.hover_pos())
+    {
+        let visible: Vec<_> = state.geometry(view, hidden).into_iter().filter(|drawing| !hidden.contains(&drawing.layer.to_string())).collect();
+        let snap = draft_snap(pointer, camera, rect, &visible, state, painter.ctx().input(|input| input.modifiers.alt));
+        let at = snap.point;
+        let points = if state.tool == Some(Tool::Rectangle) {
+            rectangle(draft.points[0], at).unwrap_or_else(|| vec![draft.points[0], at])
+        } else {
+            let mut points = draft.points.clone();
+            points.push(at);
+            points
+        };
+        pcbcraft_chrome::board::drawing(
+            painter,
+            points.iter().map(|point| camera.screen(*point, rect)).collect(),
+            state.tool == Some(Tool::Rectangle),
+            Some(width_nm as f32 * camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32),
+            false,
+            true,
+            view.layers()
+                .iter()
+                .find(|layer| layer.id.to_string() == draft.layer)
+                .map_or(pcbcraft_chrome::canvas_scheme::active().text, |layer| appearance.color(view, layer)),
+        );
+        (Canvas { camera, rect }).paint_guides(painter, snap);
+        pcbcraft_chrome::board::drawing_target(painter, camera.screen(at, rect));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::{click, click_canvas_at, harness};
+    use egui_kittest::kittest::Queryable;
+
+    /// Two accepted nets share separate pads on each resistor, so crossing the first part's
+    /// pads exercises a real engine refusal without a stale revision or invalid layer.
+    fn two_net_board() -> egui_kittest::Harness<'static, crate::PcbApp> {
+        use pcbcraft_engine::{CONNECT_PINS, INITIALIZE_BOARD_SETUP, PLACE_FOOTPRINT, PLACE_SYMBOL};
+        let mut h = harness();
+        h.set_size(egui::vec2(1400., 900.));
+        h.state_mut().run("project.new", &json!({"create_board":true}));
+        let mut symbols = Vec::new();
+        for index in 0..2 {
+            let revision = h.state().session().revision();
+            h.state_mut().run(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":index*10_000_000,"y_nm":0,"expected_revision":revision}));
+            let symbol = h.state().session().project().unwrap().symbols().last().unwrap().id();
+            symbols.push(symbol.clone());
+            let revision = h.state().session().revision();
+            h.state_mut().run(PLACE_FOOTPRINT, &json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":index*10_160_000,"y_nm":0,"expected_revision":revision}));
+        }
+        for terminal in ["1", "2"] {
+            let revision = h.state().session().revision();
+            h.state_mut().run(CONNECT_PINS, &json!({"from":{"symbol":symbols[0],"terminal":terminal},"to":{"symbol":symbols[1],"terminal":terminal},"expected_revision":revision}));
+        }
+        let revision = h.state().session().revision();
+        h.state_mut().run(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":revision}));
+        let revision = h.state().session().revision();
+        h.state_mut().run(pcbcraft_engine::board::update::INITIALIZE_BASELINE, &json!({"expected_revision":revision}));
+        assert!(h.state().message.is_none(), "{:?}", h.state().message);
+        h.run();
+        click(&mut h, "Choose workspace");
+        click(&mut h, "PCB Layout");
+        click(&mut h, "Activate layer Top");
+        h
+    }
+
+    /// Enter, path closure and rectangle completion retain their editable gesture when actual
+    /// copper validation refuses a net short; correcting that gesture commits it exactly once.
+    #[test]
+    fn rejected_copper_completion_retains_draft_for_correction() {
+        use pcbcraft_engine::persistence::encode_documents;
+        for completion in ["enter", "close", "rectangle"] {
+            let mut h = two_net_board();
+            assert!(h.state_mut().views.active.camera.set_snap_nm(10_000));
+            let view = h.state().session().project().unwrap().boards().next().unwrap();
+            let part = view.footprints().next().unwrap();
+            assert!(part.pads[0].net.is_some() && part.pads[1].net.is_some() && part.pads[0].net != part.pads[1].net);
+            let mut pads = [part.pads[0].center, part.pads[1].center];
+            pads.sort_by_key(|point| point.x_nm);
+            let [a, b] = pads;
+            let rectangle = completion == "rectangle";
+            click(&mut h, "Draw");
+            click(&mut h, if rectangle { "Draw rectangle on active layer" } else { "Draw lines on active layer" });
+            let source = h.state().views.active.input(h.state().session()).unwrap();
+            let layer = h.state().views.active.board.active_layer.clone().unwrap();
+            let points = if rectangle {
+                vec![a]
+            } else {
+                vec![a, Point { x_nm: a.x_nm, y_nm: a.y_nm + 5_000_000 }, Point { x_nm: b.x_nm, y_nm: b.y_nm + 5_000_000 }, b]
+            };
+            h.state_mut().views.active.board.drawing.draft = Some(Draft { source, layer, points: points.clone() });
+            let original = encode_documents(h.state().session().snapshot().unwrap()).unwrap();
+            let revision = h.state().session().revision();
+            if completion == "enter" {
+                h.key_press(egui::Key::Enter);
+                h.run();
+            } else {
+                let at = if rectangle { Point { x_nm: b.x_nm, y_nm: b.y_nm + 5_000_000 } } else { a };
+                let screen = h.state().views.active.camera.screen(at, h.get_by_label("PCB canvas").rect());
+                click_canvas_at(&mut h, screen);
+            }
+            assert!(
+                h.state().message.as_deref().is_some_and(|message| message.contains("would connect nets")),
+                "{completion}: {:?}, pads={pads:?}, state={:?}, tracks={:?}",
+                h.state().message,
+                h.state().views.active.board.drawing,
+                h.state().session().project().unwrap().boards().next().unwrap().tracks()
+            );
+            assert_eq!(h.state().session().revision(), revision);
+            assert_eq!(encode_documents(h.state().session().snapshot().unwrap()).unwrap(), original);
+            let draft = h.state().views.active.board.drawing.draft.as_ref().expect("rejected geometry remains editable");
+            assert_eq!(draft.points, points);
+            assert_eq!(draft.source, source);
+            h.run_steps(3);
+            assert_eq!(h.state().session().revision(), revision, "no automatic retry");
+            if rectangle {
+                let at = Point { x_nm: a.x_nm - 5_000_000, y_nm: a.y_nm + 5_000_000 };
+                let screen = h.state().views.active.camera.screen(at, h.get_by_label("PCB canvas").rect());
+                click_canvas_at(&mut h, screen);
+            } else {
+                h.key_press(egui::Key::Backspace);
+                h.run();
+                h.key_press(egui::Key::Enter);
+                h.run();
+            }
+            assert!(h.state().message.is_none(), "{completion}: {:?}", h.state().message);
+            assert!(h.state().views.active.board.drawing.draft.is_none());
+            assert_eq!(h.state().views.active.board.drawing.tool, Some(if rectangle { Tool::Rectangle } else { Tool::Lines }));
+            assert_eq!(h.state().session().revision(), revision + 1);
+            assert_eq!(h.state().session().project().unwrap().boards().next().unwrap().tracks().len(), if rectangle { 4 } else { 2 });
+            h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+            h.run();
+            assert_eq!(encode_documents(h.state().session().snapshot().unwrap()).unwrap(), original);
+        }
+    }
+
+    /// A full copper draft cannot close past the engine limit, but remains editable and can
+    /// still finish as an open 256-point path without losing the user's geometry.
+    #[test]
+    fn max_length_copper_closure_retains_draft_until_open_finish() {
+        let mut h = harness();
+        h.set_size(egui::vec2(1400., 900.));
+        h.state_mut().run("project.new", &json!({"create_board":true}));
+        h.run();
+        let revision = h.state().session().revision();
+        h.state_mut().run(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":revision}));
+        h.run();
+        click(&mut h, "Choose workspace");
+        click(&mut h, "PCB Layout");
+        let layer = h
+            .state()
+            .session()
+            .project()
+            .unwrap()
+            .boards()
+            .next()
+            .unwrap()
+            .layers()
+            .into_iter()
+            .find(|layer| layer.purpose == LayerPurpose::Copper)
+            .unwrap()
+            .id
+            .to_string();
+        h.state_mut().views.active.board.set_layer(&layer, true, None);
+        h.run();
+        click(&mut h, "Draw");
+        click(&mut h, "Draw lines on active layer");
+        let source = h.state().views.active.input(h.state().session()).unwrap();
+        let points: Vec<_> = (0..256).map(|index| Point { x_nm: index * 100_000, y_nm: if index == 0 { 0 } else { 10_000_000 } }).collect();
+        let first = h.state().views.active.camera.screen(points[0], h.get_by_label("PCB canvas").rect());
+        h.state_mut().views.active.board.drawing.draft = Some(Draft { source, layer, points: points.clone() });
+        let revision = h.state().session().revision();
+        click_canvas_at(&mut h, first);
+        assert_eq!(h.state().session().revision(), revision);
+        assert_eq!(h.state().views.active.board.drawing.draft.as_ref().unwrap().points, points);
+        h.key_press(egui::Key::Enter);
+        h.run();
+        assert!(h.state().views.active.board.drawing.draft.is_none());
+        assert_eq!(h.state().session().project().unwrap().boards().next().unwrap().tracks().len(), 255);
+        assert_eq!(h.state().session().revision(), revision + 1);
+    }
+}

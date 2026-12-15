@@ -1,0 +1,25 @@
+/target
+/dist
+# Build output of the vendored crates (they are excluded from the workspace).
+vendor/*/target
+# Private notes for the maintainers: never commit.
+/HANDOFF.md
+.pcbcraft-save/
+.pcbcraft-stage-*/
+.*.pcbcraft-lock
+
+# Opt-in CPU performance diagnostic bundles and local evidence.
+/tools/performance/pkg/
+/tools/performance/*.json
+
+# makepkg output (PKGBUILD).
+/pkg/
+/src/
+/*.pkg.tar.*
+
+# The clapp package that clapp/pack.ps1 builds.
+/clapp/pkg
+/clapp/out
+
+# Local output of the CI Rust cache action.
+/.ci-rust-cache/

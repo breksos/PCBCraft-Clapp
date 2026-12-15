@@ -1,0 +1,16 @@
+[package]
+name = "pcbcraft-agent"
+description = "The agent's command line for the PCBCraft window that the Clatch launcher runs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+base64 = "=0.22.1"
+pcbcraft-mcp = { workspace = true }
+serde_json = { workspace = true }

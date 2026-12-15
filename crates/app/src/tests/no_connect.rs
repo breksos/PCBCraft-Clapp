@@ -1,0 +1,1344 @@
+use super::*;
+use pcbcraft_engine::{PLACE_SYMBOL, no_connect, persistence::encode_documents};
+
+/// Original multi-pin connector exercises several unused terminals at desktop and compact sizes.
+fn editor(width: f32, dark: bool) -> Harness<'static, PcbApp> {
+    let mut app = PcbApp::default();
+    app.preferences.theme = if dark { crate::ThemeChoice::Dark } else { crate::ThemeChoice::Light };
+    app.parts.open = false;
+    app.properties_open = false;
+    app.run("project.new", &json!({}));
+    app.run(PLACE_SYMBOL, &json!({"definition":"header-4","x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}));
+    for view in app.views.all_mut() {
+        view.filters_open = false;
+    }
+    let mut h = Harness::builder().with_size(egui::vec2(width, 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    h
+}
+
+/// Resolve each click from the current real canvas camera rather than assuming screen geometry.
+fn pin(h: &Harness<'_, PcbApp>, index: usize) -> egui::Pos2 {
+    let p = h.state().session.project().unwrap();
+    let canvas = h.get_by_label("Schematic canvas").rect();
+    h.state().views.active.camera.screen(p.symbols()[0].pins()[index], canvas)
+}
+
+/// Q and the shared context menu edit one logical pin, with real marks, no-op and history behavior.
+#[test]
+fn no_connect_pin_actions_and_history_work_in_both_themes_and_widths() {
+    for (width, dark) in [(1400., true), (1400., false), (700., true), (700., false)] {
+        let mut h = editor(width, dark);
+        for index in 0..3 {
+            let at = pin(&h, index);
+            h.hover_at(at);
+            h.key_press(Key::Q);
+            h.run();
+            h.get_by_label(&format!("No connect J1 pin {}", index + 1));
+        }
+        let marked = h.state().session.snapshot().unwrap();
+        assert_eq!(marked.check_no_connects(h.state().session.revision()).markers.len(), 3);
+        let revision = h.state().session.revision();
+        let at = pin(&h, 0);
+        h.hover_at(at);
+        h.key_press(Key::Q);
+        h.run();
+        assert_eq!(h.state().session.revision(), revision);
+        assert!(Arc::ptr_eq(&marked, &h.state().session.snapshot().unwrap()));
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
+            h.run();
+        }
+        click(&mut h, "Delete");
+        assert!(h.query_by_label("No connect J1 pin 1").is_none());
+        h.get_by_label("No connect J1 pin 2");
+        h.state_mut().run("edit.undo", &json!({}));
+        h.run();
+        h.get_by_label("No connect J1 pin 1");
+        h.state_mut().run("edit.redo", &json!({}));
+        h.run();
+        assert!(h.query_by_label("No connect J1 pin 1").is_none());
+    }
+}
+
+/// Explicit marking cannot create free flags; cancelling leaves exact project bytes and history.
+#[test]
+fn no_connect_tool_cancel_and_empty_space_are_inert() {
+    let mut h = editor(1400., true);
+    let before = h.state().session.snapshot().unwrap();
+    let bytes = encode_documents(before.clone()).unwrap();
+    click(&mut h, "Mark unused pins or wire ends (Q)");
+    assert!(matches!(h.state().views.active.schematic.tool, Some(Tool::NoConnect { .. })));
+    let canvas = h.get_by_label("Schematic canvas").rect();
+    click_canvas_at(&mut h, canvas.right_bottom() - egui::vec2(30., 30.));
+    h.key_press(Key::Escape);
+    h.run();
+    assert!(h.state().views.active.schematic.tool.is_none());
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), bytes);
+}
+
+/// The repeated ribbon tool authors visible marks on actual pin clicks, then remains armed
+/// for the next pin. The Q shortcut must not be required to finish the toolbar interaction.
+#[test]
+fn no_connect_ribbon_tool_marks_clicked_pins_repeatedly() {
+    for (width, dark) in [(1400., true), (700., false)] {
+        let mut h = editor(width, dark);
+        click(&mut h, "Mark unused pins or wire ends (Q)");
+        for index in 0..3 {
+            let at = pin(&h, index);
+            click_canvas_at(&mut h, at);
+            assert!(h.state().message.is_none(), "{:?}", h.state().message);
+            h.get_by_label(&format!("No connect J1 pin {}", index + 1));
+            assert!(matches!(h.state().views.active.schematic.tool, Some(Tool::NoConnect { .. })));
+            h.hover_at(at);
+            h.run();
+            assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::None);
+        }
+        assert_eq!(h.state().session.project().unwrap().check_no_connects(h.state().session.revision()).total_markers, 3);
+    }
+}
+
+/// The no-connect glyph replaces the system arrow with its cross centered on the click point,
+/// including exact pin snaps. Moving or canceling it leaves the authored document untouched.
+#[test]
+fn no_connect_tool_shows_a_cursor_before_finding_a_pin() {
+    let mut h = editor(1400., true);
+    let before = h.state().session.snapshot().unwrap();
+    click(&mut h, "Mark unused pins or wire ends (Q)");
+    let canvas = h.get_by_label("Schematic canvas").rect();
+    let terminal = pin(&h, 0);
+    for (pointer, target) in [
+        (canvas.center() + egui::vec2(100., 80.), canvas.center() + egui::vec2(100., 80.)),
+        (canvas.right_bottom() - egui::vec2(10., 10.), canvas.right_bottom() - egui::vec2(10., 10.)),
+        (terminal + egui::vec2(3., 2.), terminal),
+    ] {
+        h.hover_at(pointer);
+        h.run();
+        let lines = h
+            .output()
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::LineSegment { points, stroke }
+                    if stroke.color == Tokens::drawing().accent && points.iter().all(|point| point.distance(pointer) < 90.) =>
+                {
+                    Some(*points)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(lines.len(), 2, "the armed cursor is a cross centered on its attachment point");
+        let bounds = lines.iter().fold(egui::Rect::NOTHING, |bounds, points| bounds.union(egui::Rect::from_two_pos(points[0], points[1])));
+        assert!(bounds.width() >= 32. && bounds.height() >= 32., "the cursor must remain legible");
+        let diagonals = lines.iter().filter(|points| (points[1].x - points[0].x).abs() > 1. && (points[1].y - points[0].y).abs() > 1.);
+        assert_eq!(diagonals.clone().count(), 2);
+        for points in diagonals {
+            assert!(points[0].lerp(points[1], 0.5).distance(target) < 0.1, "the cross must mark the click point");
+        }
+        assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::None);
+    }
+    h.hover_at(canvas.center() + egui::vec2(100., 80.));
+    h.key_press(Key::Escape);
+    h.run();
+    assert_ne!(h.output().platform_output.cursor_icon, egui::CursorIcon::None);
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+    assert_eq!(h.state().session.project().unwrap().check_no_connects(h.state().session.revision()).total_markers, 0);
+}
+
+/// Read-only report navigation and deliberate removal use stable addresses, and a stale
+/// captured view action cannot mark a changed document.
+#[test]
+fn no_connect_report_and_stale_actions_keep_revision_authority() {
+    let mut h = editor(1400., true);
+    let at = pin(&h, 0);
+    h.hover_at(at);
+    h.key_press(Key::Q);
+    h.run();
+    let before = h.state().session.snapshot().unwrap();
+    h.state_mut().run_erc();
+    h.run();
+    h.get_by_label("Electrical rules check");
+    click(&mut h, "Show J1 pin 1");
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+    let source = h.state().views.active.input(&h.state().session).unwrap();
+    let p = h.state().session.project().unwrap();
+    let target = p.no_connect_target(p.symbols()[0].terminals()[1]).unwrap();
+    h.state_mut().run("project.rename", &json!({"name":"Changed"}));
+    let changed = h.state().session.snapshot().unwrap();
+    h.state_mut().view_click(source, Click::NoConnect(target.into(), true));
+    h.run();
+    assert!(Arc::ptr_eq(&changed, &h.state().session.snapshot().unwrap()));
+    let report = h.state_mut().session.execute(no_connect::CHECK, &json!({})).unwrap();
+    assert_eq!(report["no_connect_check"]["markers"].as_array().unwrap().len(), 1);
+}
+
+/// Mark geometry follows a real Grab/rotate preview, and cancelling restores both the drawn
+/// endpoint and exact authored bytes without creating an extra marker transform record.
+#[test]
+fn no_connect_marks_follow_cancelled_grab_and_rotation_preview() {
+    let mut h = editor(1400., true);
+    let at = pin(&h, 0);
+    h.hover_at(at);
+    h.key_press(Key::Q);
+    h.run();
+    let before = h.state().session.snapshot().unwrap();
+    let bytes = encode_documents(before.clone()).unwrap();
+    let marker = h.get_by_label("No connect J1 pin 1").rect().center();
+    let canvas = h.get_by_label("Schematic canvas").rect();
+    let center = h.state().views.active.camera.screen(before.symbols()[0].position, canvas);
+    h.hover_at(center);
+    h.key_press(Key::G);
+    h.run();
+    assert!(matches!(h.state().views.active.schematic.tool, Some(Tool::Move { .. })));
+    h.hover_at(center + egui::vec2(100., 60.));
+    h.key_press(Key::R);
+    h.run();
+    assert_ne!(h.get_by_label("No connect J1 pin 1").rect().center(), marker);
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+    h.key_press(Key::Escape);
+    h.run();
+    assert_eq!(h.get_by_label("No connect J1 pin 1").rect().center(), marker);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), bytes);
+}
+
+/// Real X/Y shortcuts carry the drawn cross to the same logical pin at every quarter turn;
+/// Undo/Redo restores the mark position, and Q can still pick the mirrored pin without edits.
+#[test]
+fn no_connect_marks_follow_mirror_shortcuts_and_remain_pickable() {
+    for turn in 0..4 {
+        for key in [Key::X, Key::Y] {
+            let mut h = editor(1400., true);
+            let symbol = h.state().session.project().unwrap().symbols()[0].id();
+            let revision = h.state().session.revision();
+            h.state_mut().run(pcbcraft_engine::SET_SYMBOL_FIELDS, &json!({"symbol":symbol,"rotation":turn*90,"expected_revision":revision}));
+            h.run();
+            h.hover_at(pin(&h, 0));
+            h.key_press(Key::Q);
+            h.run();
+            let before = h.state().session.snapshot().unwrap();
+            let terminal = before.symbols()[0].terminals()[0];
+            let target = before.no_connect_target(terminal).unwrap();
+            let marker = h.get_by_label("No connect J1 pin 1").rect().center();
+            let canvas = h.get_by_label("Schematic canvas").rect();
+            let center = h.state().views.active.camera.screen(before.symbols()[0].position, canvas);
+            h.hover_at(center);
+            h.key_press(key);
+            h.run();
+            assert!(h.state().message.is_none(), "{:?}", h.state().message);
+            assert!(h.state().session.project().unwrap().symbols()[0].is_mirrored());
+            let mirrored = h.get_by_label("No connect J1 pin 1").rect().center();
+            assert!(mirrored.distance(pin(&h, 0)) < 0.1);
+            let report = h.state().session.project().unwrap().check_no_connects(h.state().session.revision());
+            assert_eq!(report.markers[0].target, target);
+
+            h.state_mut().run("edit.undo", &json!({}));
+            h.run();
+            assert_eq!(h.get_by_label("No connect J1 pin 1").rect().center(), marker);
+            h.state_mut().run("edit.redo", &json!({}));
+            h.run();
+            assert_eq!(h.get_by_label("No connect J1 pin 1").rect().center(), mirrored);
+            let snapshot = h.state().session.snapshot().unwrap();
+            let revision = h.state().session.revision();
+            h.hover_at(pin(&h, 0));
+            h.key_press(Key::Q);
+            h.run();
+            assert_eq!(h.state().session.revision(), revision);
+            assert!(Arc::ptr_eq(&snapshot, &h.state().session.snapshot().unwrap()));
+        }
+    }
+}
+
+/// A supply pin repeated on separate sheets has one logical conflict color. Bare repeated
+/// appearances stay normal; wiring either appearance colors both crosses as errors.
+#[test]
+fn no_connect_shared_terminal_color_matches_the_report_on_every_sheet() {
+    let mut h = editor(1400., true);
+    h.state_mut().run("project.new", &json!({}));
+    h.state_mut().run(
+        pcbcraft_engine::library::sources::LOAD,
+        &json!({"source":"units","documents":{
+            "library.json":include_str!("../../../../examples/native-parts/library.json"),
+            "symbols/dual.json":include_str!("../../../../examples/native-parts/symbols/dual-amplifier.json"),
+        }}),
+    );
+    let definition = h.state().session.libraries().latest_symbol("parts-demo", "dual-amplifier").unwrap();
+    let revision = h.state().session.revision();
+    h.state_mut().place_catalog_symbol(&definition, json!({"x_nm":0,"y_nm":0,"expected_revision":revision}));
+    let first = h.state().session.project().unwrap().symbols()[0].clone();
+    let root = h.state().session.project().unwrap().sheet_target();
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::sheets::CREATE_SHEET, &json!({"name":"Second","expected_revision":revision}));
+    let second = h.state().session.project().unwrap().sheets().nth(1).unwrap().target;
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::PLACE_UNIT,
+        &json!({"sheet":second.id(),"component":first.component_id(),"unit":"b","x_nm":0,"y_nm":0,"expected_revision":revision}),
+    );
+    let revision = h.state().session.revision();
+    h.state_mut().run(no_connect::SET, &json!({"target":{"part":first.component_id(),"terminal":"3"},"marked":true,"expected_revision":revision}));
+    for connected in [false, true] {
+        if connected {
+            let revision = h.state().session.revision();
+            h.state_mut()
+                .run(no_connect::SET, &json!({"target":{"part":first.component_id(),"terminal":"3"},"marked":false,"expected_revision":revision}));
+            let p = h.state().session.project().unwrap().for_sheet(second).unwrap();
+            let terminal = p.symbols()[0].terminals().into_iter().find(|pin| pin.number() == "3").unwrap();
+            let at = p.terminal_position(terminal).unwrap();
+            let revision = h.state().session.revision();
+            h.state_mut().run(
+                pcbcraft_engine::DRAW_WIRE,
+                &json!({"sheet":second.id(),"from":terminal.inspect(),"to":{"x_nm":at.x_nm+12_700_000,"y_nm":at.y_nm},"bends":[],"expected_revision":revision}),
+            );
+            let revision = h.state().session.revision();
+            h.state_mut()
+                .run(no_connect::SET, &json!({"target":{"part":first.component_id(),"terminal":"3"},"marked":true,"expected_revision":revision}));
+        }
+        assert!(h.state().message.is_none(), "{:?}", h.state().message);
+        for sheet in [root, second] {
+            let app = h.state_mut();
+            app.views.active.open_document(crate::editor_view::DocumentTarget::Sheet(sheet), &app.session);
+            h.run();
+            let center = h.get_by_label("No connect U1 pin 3").rect().center();
+            let expected = if connected { Tokens::get().error } else { Tokens::get().schematic_no_connect };
+            let crosses = h
+                .output()
+                .shapes
+                .iter()
+                .filter(|shape| {
+                    matches!(&shape.shape, egui::Shape::LineSegment { points, stroke }
+                    if stroke.width == 2. && stroke.color == expected && points[0].lerp(points[1], 0.5).distance(center) < 0.1)
+                })
+                .count();
+            assert_eq!(crosses, 2, "connected={connected}, sheet={sheet:?}");
+            let report = h.state().session.project().unwrap().check_no_connects(h.state().session.revision());
+            assert_eq!(report.markers[0].issues.contains(&"no_connect_connected"), connected);
+        }
+    }
+}
+
+/// Clicking the visible pin lead snaps to its terminal at every mirrored/rotated pose, rather
+/// than requiring a click on an invisible six-point target at the end of the lead.
+#[test]
+fn no_connect_clicks_the_drawn_pin_lead_at_every_pose() {
+    use pcbcraft_engine::schematic::{Point, place};
+    for turn in 0..4 {
+        for mirrored in [false, true] {
+            let mut h = editor(1400., true);
+            h.state_mut().browser.open = false;
+            let symbol = h.state().session.project().unwrap().symbols()[0].id();
+            let revision = h.state().session.revision();
+            h.state_mut().run(pcbcraft_engine::SET_SYMBOL_FIELDS, &json!({"symbol":symbol,"rotation":turn*90,"expected_revision":revision}));
+            if mirrored {
+                let revision = h.state().session.revision();
+                h.state_mut().run(pcbcraft_engine::MIRROR_SYMBOL, &json!({"symbol":symbol,"axis":"horizontal","expected_revision":revision}));
+            }
+            h.run();
+            click(&mut h, "Mark unused pins or wire ends (Q)");
+            let p = h.state().session.project().unwrap();
+            let symbol = &p.symbols()[0];
+            let lead = &symbol.unit_definition().pins()[0];
+            let end = lead.appearance.as_ref().unwrap().end(lead.offset);
+            let (x_nm, y_nm) = place(
+                lead.offset.x_nm + 3 * (end.x_nm - lead.offset.x_nm) / 4,
+                lead.offset.y_nm + 3 * (end.y_nm - lead.offset.y_nm) / 4,
+                symbol.turns(),
+                symbol.is_mirrored(),
+            );
+            let canvas = h.get_by_label("Schematic canvas").rect();
+            let point = h.state().views.active.camera.screen(Point { x_nm: symbol.position.x_nm + x_nm, y_nm: symbol.position.y_nm + y_nm }, canvas);
+            assert!(point.distance(pin(&h, 0)) > 12.);
+            click_canvas_at(&mut h, point);
+            assert!(h.state().message.is_none(), "{:?}", h.state().message);
+            h.get_by_label("No connect J1 pin 1");
+            let report = h.state().session.project().unwrap().check_no_connects(h.state().session.revision());
+            assert_eq!(report.total_markers, 1);
+            assert_eq!(report.markers[0].target.terminal, "1");
+        }
+    }
+}
+
+/// The toolbar and Q both mark a real open wire end. Report navigation/removal share the same
+/// address, while an interior click gets feedback instead of silently doing nothing.
+#[test]
+fn no_connect_wire_end_placement_report_and_removal_work() {
+    use pcbcraft_engine::schematic::{GRID_NM, Point};
+    for (width, dark) in [(1400., true), (700., false)] {
+        let mut h = editor(width, dark);
+        h.state_mut().browser.open = false;
+        let p = h.state().session.project().unwrap();
+        let terminal = p.symbols()[0].terminals()[1];
+        let at = Point { x_nm: -13 * GRID_NM, y_nm: -GRID_NM };
+        let revision = h.state().session.revision();
+        h.state_mut().run(pcbcraft_engine::DRAW_WIRE, &json!({"from":terminal.inspect(),"to":at,"bends":[],"expected_revision":revision}));
+        h.run();
+        let before = h.state().session.snapshot().unwrap();
+        let graph = before.inspect_schematic()["netlist"].clone();
+        let canvas = h.get_by_label("Schematic canvas").rect();
+        let end = h.state().views.active.camera.screen(at, canvas);
+        click(&mut h, "Mark unused pins or wire ends (Q)");
+        click_canvas_at(&mut h, end + egui::vec2(5., 3.));
+        assert!(h.state().message.is_none(), "{:?}", h.state().message);
+        h.get_by_label("No connect wire end");
+        let report = h.state().session.project().unwrap().check_no_connects(h.state().session.revision());
+        assert_eq!(report.wire_markers.len(), 1);
+        assert!(report.wire_findings.is_empty());
+        assert_eq!(report.wire_markers[0].appearance.at, at);
+        assert_eq!(h.state().session.project().unwrap().inspect_schematic()["netlist"], graph);
+        h.key_press(Key::Escape);
+        h.run();
+        h.state_mut().run_erc();
+        h.run();
+        click(&mut h, "Show wire end");
+        assert!(h.state().views.active.schematic.selection.single_wire().is_some());
+        h.state_mut().run_erc();
+        h.run();
+        click(&mut h, "Remove marker");
+        assert!(h.query_by_label("No connect wire end").is_none());
+        let current = h.get_by_label("Schematic canvas").rect();
+        let end = h.state().views.active.camera.screen(at, current);
+        h.hover_at(end);
+        h.key_press(Key::Q);
+        h.run();
+        h.get_by_label("No connect wire end");
+        h.state_mut().run("edit.undo", &json!({}));
+        h.run();
+        assert!(h.query_by_label("No connect wire end").is_none());
+        click(&mut h, "Mark unused pins or wire ends (Q)");
+        let p = h.state().session.project().unwrap();
+        let midpoint = Point { x_nm: -9 * GRID_NM, y_nm: -GRID_NM };
+        let current = h.get_by_label("Schematic canvas").rect();
+        let middle = h.state().views.active.camera.screen(midpoint, current);
+        let revision = h.state().session.revision();
+        let snapshot = Arc::new(p.clone());
+        click_canvas_at(&mut h, middle);
+        assert!(h.state().message.as_ref().is_some_and(|message| message.contains("open wire end")));
+        assert_eq!(h.state().session.revision(), revision);
+        assert_same_content(&snapshot, &h.state().session.snapshot().unwrap());
+    }
+}
+
+/// A marker placed by GUI input survives the native Save and Open completion paths, with
+/// byte-identical repeat saves and a restored navigable ERC intent record.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn no_connect_wire_end_survives_native_save_and_reopen() {
+    use pcbcraft_engine::schematic::{GRID_NM, Point};
+    let mut h = editor(1400., true);
+    h.state_mut().browser.open = false;
+    let pin = h.state().session.project().unwrap().symbols()[0].terminals()[1];
+    let at = Point { x_nm: -13 * GRID_NM, y_nm: -GRID_NM };
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::DRAW_WIRE, &json!({"from":pin.inspect(),"to":at,"bends":[],"expected_revision":revision}));
+    h.run();
+    let canvas = h.get_by_label("Schematic canvas").rect();
+    let end = h.state().views.active.camera.screen(at, canvas);
+    click(&mut h, "Mark unused pins or wire ends (Q)");
+    click_canvas_at(&mut h, end);
+    h.key_press(Key::Escape);
+    h.run();
+    h.get_by_label("No connect wire end");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("intentional-termination");
+    h.state_mut().files.use_stand_in();
+    h.key_press_modifiers(Modifiers::COMMAND, Key::S);
+    h.run();
+    assert!(h.state().files.stand_in_waiting());
+    h.state_mut().files.finish_stand_in(path.clone());
+    h.run();
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    let docs = pcbcraft_storage::load(&path).unwrap();
+    h.key_press_modifiers(Modifiers::COMMAND, Key::S);
+    h.run();
+    h.state_mut().files.finish_stand_in(path.clone());
+    h.run();
+    assert_eq!(pcbcraft_storage::load(&path).unwrap(), docs);
+    let revision = h.state().session.revision();
+    h.state_mut().files.open_path_for_test(&path, revision);
+    h.run();
+    h.get_by_label("No connect wire end");
+    let report = h.state().session.project().unwrap().check_no_connects(h.state().session.revision());
+    assert_eq!(report.wire_markers.len(), 1);
+    assert!(report.wire_findings.is_empty());
+    assert_eq!(report.wire_markers[0].appearance.at, at);
+}
+
+/// Use actual pointer modifiers for additive/toggle selection without borrowing a tool's input.
+fn marker_click(h: &mut Harness<'_, PcbApp>, at: egui::Pos2, modifiers: Modifiers) {
+    h.hover_at(at);
+    h.run();
+    h.event(egui::Event::ModifiersChanged(modifiers));
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerMoved(at));
+        h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers });
+        if pressed {
+            h.run_steps(1);
+        } else {
+            h.run();
+        }
+    }
+    h.event(egui::Event::ModifiersChanged(Modifiers::NONE));
+    h.run();
+}
+
+/// Clicking an X takes precedence over starting a wire. Delete/Backspace remove only selected
+/// intent; modifier selection, Undo/Redo and the dedicated filter all preserve the owners.
+#[test]
+fn no_connect_select_and_delete_preserves_pins_and_wires() {
+    use pcbcraft_engine::schematic::{GRID_NM, Point};
+    for (width, dark) in [(1400., true), (700., false)] {
+        let mut h = editor(width, dark);
+        h.state_mut().browser.open = false;
+        for index in 0..2 {
+            let at = pin(&h, index);
+            h.hover_at(at);
+            h.key_press(Key::Q);
+            h.run();
+        }
+        let terminal = h.state().session.project().unwrap().symbols()[0].terminals()[2];
+        let end = Point { x_nm: -13 * GRID_NM, y_nm: GRID_NM };
+        let revision = h.state().session.revision();
+        h.state_mut().run(pcbcraft_engine::DRAW_WIRE, &json!({"from":terminal.inspect(),"to":end,"bends":[],"expected_revision":revision}));
+        h.run();
+        let canvas = h.get_by_label("Schematic canvas").rect();
+        let wire_at = h.state().views.active.camera.screen(end, canvas);
+        h.hover_at(wire_at);
+        h.key_press(Key::Q);
+        h.run();
+        let before = h.state().session.snapshot().unwrap();
+        assert_eq!(before.check_no_connects(0).total_markers, 3, "fixture markers={:?}", before.check_no_connects(0));
+        let docs = encode_documents(before.clone()).unwrap();
+        let revision = h.state().session.revision();
+        let at = pin(&h, 0);
+        assert!(crate::no_connect::marker_at(&before, &h.state().views.active.camera, canvas, at).is_some(), "missing geometric hit at {at:?}");
+        marker_click(&mut h, at, Modifiers::NONE);
+        assert_eq!(
+            h.state().views.active.schematic.selection.no_connects.len(),
+            1,
+            "selection={:?},tool={:?},filter={},message={:?}",
+            h.state().views.active.schematic.selection,
+            h.state().views.active.schematic.tool,
+            h.state().views.active.filters.no_connects,
+            h.state().message
+        );
+        assert!(h.state().views.active.schematic.selection.symbols.is_empty());
+        assert!(h.state().views.active.schematic.selection.wires.is_empty());
+        assert!(h.state().views.active.schematic.selected_leg.is_none());
+        assert_ne!(h.output().platform_output.cursor_icon, egui::CursorIcon::None, "a selectable X must not show the wiring cursor");
+        assert!(h.state().views.active.schematic.tool.is_none(), "clicking X must not start a wire");
+        assert_eq!(h.state().session.revision(), revision);
+        h.key_press(Key::Delete);
+        h.run();
+        assert_eq!(h.state().session.project().unwrap().check_no_connects(0).total_markers, 2);
+        assert_eq!(h.state().session.project().unwrap().wires(), before.wires());
+        assert_eq!(h.state().session.project().unwrap().symbols(), before.symbols());
+        h.state_mut().run("edit.undo", &json!({}));
+        h.run();
+        assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), docs);
+        let at = pin(&h, 0);
+        marker_click(&mut h, at, Modifiers::NONE);
+        let at = pin(&h, 1);
+        marker_click(&mut h, at, Modifiers::SHIFT);
+        assert_eq!(h.state().views.active.schematic.selection.no_connects.len(), 2);
+        let at = pin(&h, 0);
+        marker_click(&mut h, at, Modifiers::CTRL);
+        assert_eq!(h.state().views.active.schematic.selection.no_connects.len(), 1);
+        marker_click(&mut h, wire_at, Modifiers::SHIFT);
+        assert_eq!(h.state().views.active.schematic.selection.no_connects.len(), 2);
+        h.key_press(Key::Backspace);
+        h.run();
+        let after = h.state().session.snapshot().unwrap();
+        assert_eq!(after.check_no_connects(0).total_markers, 1);
+        assert_eq!(after.symbols(), before.symbols());
+        assert_eq!(after.wires(), before.wires());
+        assert_eq!(after.inspect_schematic()["netlist"], before.inspect_schematic()["netlist"]);
+        h.state_mut().run("edit.undo", &json!({}));
+        h.run();
+        let id = h.state().views.active.id();
+        h.state_mut().set_selection_filters(id, &json!({"symbols":false,"wires":false})).unwrap();
+        h.run();
+        let at = pin(&h, 0);
+        marker_click(&mut h, at, Modifiers::NONE);
+        assert_eq!(h.state().views.active.schematic.selection.no_connects.len(), 1);
+        h.key_press(Key::Delete);
+        h.run();
+        assert_eq!(h.state().session.project().unwrap().check_no_connects(0).total_markers, 2);
+        assert_eq!(h.state().session.project().unwrap().symbols(), before.symbols());
+        h.state_mut().run("edit.undo", &json!({}));
+        h.run();
+        let at = pin(&h, 0);
+        marker_click(&mut h, at, Modifiers::NONE);
+        h.state_mut().set_selection_filters(id, &json!({"no_connects":false})).unwrap();
+        h.run();
+        assert!(h.state().views.active.schematic.selection.no_connects.is_empty());
+        h.key_press(Key::Delete);
+        h.run();
+        assert_eq!(h.state().session.project().unwrap().check_no_connects(0).total_markers, 3);
+        assert_eq!(h.state().session.project().unwrap().wires(), before.wires());
+    }
+}
+
+/// A containment marquee can select only the mark, and Select All includes marks as distinct
+/// objects. Marker selection and its filter never mutate the document.
+#[test]
+fn no_connect_marquee_and_select_all_include_markers() {
+    let mut h = editor(1400., true);
+    h.state_mut().browser.open = false;
+    let at = pin(&h, 0);
+    h.hover_at(at);
+    h.key_press(Key::Q);
+    h.run();
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let at = pin(&h, 0);
+    let (from, to) = (at - egui::vec2(10., 9.), at + egui::vec2(10., 9.));
+    h.event(egui::Event::PointerMoved(from));
+    h.event(egui::Event::PointerButton { pos: from, button: egui::PointerButton::Secondary, pressed: true, modifiers: Modifiers::NONE });
+    h.run();
+    h.event(egui::Event::PointerMoved(to));
+    h.run();
+    h.event(egui::Event::PointerButton { pos: to, button: egui::PointerButton::Secondary, pressed: false, modifiers: Modifiers::NONE });
+    h.run();
+    assert_eq!(h.state().views.active.schematic.selection.no_connects.len(), 1);
+    assert!(h.state().views.active.schematic.selection.symbols.is_empty());
+    h.key_press(Key::Delete);
+    h.run();
+    assert!(h.query_by_label("No connect J1 pin 1").is_none());
+    assert_eq!(h.state().session.project().unwrap().symbols().len(), 1);
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    h.state_mut().select_all_schematic();
+    h.run();
+    assert_eq!(h.state().views.active.schematic.selection.no_connects.len(), 1);
+    assert_eq!(h.state().views.active.schematic.selection.symbols.len(), 1);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// Explicit wiring is blocked at marked pins and wire ends in either direction. The draft
+/// remains available after a rejected destination; removing the X allows the same route.
+#[test]
+fn no_connect_marks_block_explicit_wiring_until_removed() {
+    use pcbcraft_engine::schematic::{GRID_NM, Point};
+    for wire_end in [false, true] {
+        let mut h = editor(1400., true);
+        h.state_mut().browser.open = false;
+        let mut target_at = pin(&h, 0);
+        if wire_end {
+            let terminal = h.state().session.project().unwrap().symbols()[0].terminals()[0];
+            let end = Point { x_nm: -13 * GRID_NM, y_nm: -3 * GRID_NM };
+            let revision = h.state().session.revision();
+            h.state_mut().run(pcbcraft_engine::DRAW_WIRE, &json!({"from":terminal.inspect(),"to":end,"bends":[],"expected_revision":revision}));
+            h.run();
+            target_at = h.state().views.active.camera.screen(end, h.get_by_label("Schematic canvas").rect());
+        }
+        h.hover_at(target_at);
+        h.key_press(Key::Q);
+        h.run();
+        let before = h.state().session.snapshot().unwrap();
+        let revision = h.state().session.revision();
+        // W only arms the tool; clicking a marked endpoint must not capture it as a source.
+        h.hover_at(target_at);
+        h.key_press(Key::W);
+        h.run();
+        assert!(matches!(h.state().views.active.schematic.tool, Some(Tool::Wire { start: None, .. })));
+        assert!(h.state().message.is_none());
+        click_canvas_at(&mut h, target_at);
+        assert!(h.state().message.as_ref().is_some_and(|m| m.contains("Remove the no-connect")));
+        assert_eq!(h.state().session.revision(), revision);
+        h.key_press(Key::Escape);
+        h.run();
+        let from = pin(&h, 1);
+        h.hover_at(from);
+        h.key_press(Key::W);
+        h.run();
+        click_canvas_at(&mut h, from);
+        h.hover_at(target_at + egui::vec2(0., -10.));
+        h.run_steps(1);
+        assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::NotAllowed);
+        click_canvas_at(&mut h, target_at);
+        assert!(h.state().message.as_ref().is_some_and(|m| m.contains("Remove the no-connect")));
+        assert!(matches!(h.state().views.active.schematic.tool, Some(Tool::Wire { start: Some(_), .. })));
+        assert_same_content(&before, &h.state().session.snapshot().unwrap());
+        h.key_press(Key::Escape);
+        h.run();
+        h.key_press(Key::Escape);
+        h.run();
+        marker_click(&mut h, target_at, Modifiers::NONE);
+        h.key_press(Key::Delete);
+        h.run();
+        let from = pin(&h, 1);
+        h.hover_at(from);
+        h.key_press(Key::W);
+        h.run();
+        click_canvas_at(&mut h, from);
+        click_canvas_at(&mut h, target_at);
+        h.key_press(Key::Escape);
+        h.run();
+        assert!(h.state().message.is_none(), "{:?}", h.state().message);
+        assert_eq!(h.state().session.project().unwrap().wires().len(), before.wires().len() + 1);
+    }
+}
+
+/// Approach from outside the X's narrow ink hit area, checking each first frame and clicking
+/// without a settled hover. Neither the magnetic preview nor an automatic wire may appear.
+#[test]
+fn no_connect_hover_approach_and_fast_click_do_not_start_wires() {
+    use pcbcraft_engine::schematic::{GRID_NM, Point};
+    for (width, dark) in [(1400., true), (700., false)] {
+        let mut h = editor(width, dark);
+        h.state_mut().browser.open = false;
+        let at = pin(&h, 0);
+        h.hover_at(at);
+        h.key_press(Key::Q);
+        h.run();
+        let terminal = h.state().session.project().unwrap().symbols()[0].terminals()[2];
+        let end = Point { x_nm: -13 * GRID_NM, y_nm: GRID_NM };
+        let revision = h.state().session.revision();
+        h.state_mut().run(pcbcraft_engine::DRAW_WIRE, &json!({"from":terminal.inspect(),"to":end,"bends":[],"expected_revision":revision}));
+        h.run();
+        let canvas = h.get_by_label("Schematic canvas").rect();
+        let wire_at = h.state().views.active.camera.screen(end, canvas);
+        h.hover_at(wire_at);
+        h.key_press(Key::Q);
+        h.run();
+        let before = h.state().session.snapshot().unwrap();
+        let revision = h.state().session.revision();
+        let docs = encode_documents(before.clone()).unwrap();
+        for center in [pin(&h, 0), wire_at] {
+            for offset in
+                [egui::vec2(0., -13.), egui::vec2(12., 0.), egui::vec2(-12., 0.), egui::vec2(-9., -9.), egui::vec2(9., -9.), egui::Vec2::ZERO]
+            {
+                let point = center + offset;
+                h.hover_at(point);
+                h.run_steps(1);
+                assert_ne!(h.output().platform_output.cursor_icon, egui::CursorIcon::None, "hover offset={offset:?}");
+                assert!(
+                    !h.output().shapes.iter().any(|shape| matches!(&shape.shape,egui::Shape::Circle(circle)
+                    if (circle.radius-pcbcraft_chrome::theme::WIRE_CURSOR_TARGET_RADIUS).abs()<0.01
+                    && circle.center.distance(center)<0.01 && circle.stroke.color==Tokens::get().schematic_wire)),
+                    "connection ring at offset={offset:?}"
+                );
+                // Move back out, then press at the new location immediately: no settled frame.
+                h.hover_at(canvas.center() + egui::vec2(150., 100.));
+                h.run();
+                h.drag_at(point);
+                h.run_steps(1);
+                h.drop_at(point);
+                h.run();
+                assert!(h.state().views.active.schematic.tool.is_none(), "fast click offset={offset:?}: {:?}", h.state().views.active.schematic.tool);
+                assert_eq!(h.state().session.revision(), revision);
+                assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), docs);
+            }
+        }
+        let id = h.state().views.active.id();
+        h.state_mut().set_selection_filters(id, &json!({"no_connects":false})).unwrap();
+        h.run();
+        let point = pin(&h, 0) + egui::vec2(0., -13.);
+        click_canvas_at(&mut h, point);
+        assert!(h.state().views.active.schematic.tool.is_none(), "hiding marker selection must not enable accidental wiring");
+        assert_eq!(h.state().session.revision(), revision);
+    }
+}
+
+/// Begin a physical marker drag with a held primary button, preserving its click offset.
+fn start_marker_drag(h: &mut Harness<'_, PcbApp>, from: egui::Pos2, to: egui::Pos2) {
+    h.hover_at(from);
+    h.run();
+    h.event(egui::Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+    h.run_steps(1);
+    h.event(egui::Event::PointerMoved(from.lerp(to, 0.5)));
+    h.run_steps(1);
+    h.event(egui::Event::PointerMoved(to));
+    h.run_steps(1);
+}
+
+/// Release without PointerGone so the existing endpoint tool can resolve the final destination.
+fn release_marker_drag(h: &mut Harness<'_, PcbApp>, at: egui::Pos2) {
+    h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+    h.run();
+}
+
+/// The selected wire-end X stretches its attached route through the junction tool, retaining
+/// identity and selection. Preview/cancel are read-only; commit, reopen and Undo retain intent.
+#[test]
+fn no_connect_wire_end_drag_moves_wire_and_keeps_marker_selected() {
+    use pcbcraft_engine::schematic::{GRID_NM, Point};
+    for (width, dark) in [(1400., true), (700., false)] {
+        let mut h = editor(width, dark);
+        h.state_mut().browser.open = false;
+        let pin0 = h.state().session.project().unwrap().symbols()[0].terminals()[0];
+        let (end, to) = (Point { x_nm: -13 * GRID_NM, y_nm: 5 * GRID_NM }, Point { x_nm: -18 * GRID_NM, y_nm: 9 * GRID_NM });
+        let revision = h.state().session.revision();
+        h.state_mut().run(
+            pcbcraft_engine::DRAW_WIRE,
+            &json!({"from":pin0.inspect(),"to":end,"bends":[{"x_nm":end.x_nm,"y_nm":-3*GRID_NM}],"expected_revision":revision}),
+        );
+        h.run();
+        let canvas = h.get_by_label("Schematic canvas").rect();
+        let at = h.state().views.active.camera.screen(end, canvas);
+        h.hover_at(at);
+        h.key_press(Key::Q);
+        h.run();
+        marker_click(&mut h, at, Modifiers::NONE);
+        let before = h.state().session.snapshot().unwrap();
+        let docs = encode_documents(before.clone()).unwrap();
+        let target = before.check_no_connects(0).wire_markers[0].target.clone();
+        let screen = h.state().views.active.camera.screen(to, canvas);
+        start_marker_drag(&mut h, at + egui::vec2(3., 3.), screen + egui::vec2(3., 3.));
+        assert!(matches!(h.state().views.active.schematic.tool,Some(Tool::Reshape{ref drag,..}) if drag.marker.as_ref()==Some(&target)));
+        assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+        assert!(h.get_by_label("No connect wire end").rect().center().distance(screen) < 1.);
+        release_marker_drag(&mut h, screen + egui::vec2(3., 3.));
+        assert!(h.state().message.is_none(), "{:?}", h.state().message);
+        let moved = h.state().session.snapshot().unwrap();
+        assert_eq!(moved.check_no_connects(0).wire_markers[0].appearance.at, to);
+        assert_eq!(moved.check_no_connects(0).wire_markers[0].target, target);
+        assert_ne!(moved.wire_path(&moved.wires()[0]), before.wire_path(&before.wires()[0]));
+        assert_eq!(moved.inspect_schematic()["netlist"], before.inspect_schematic()["netlist"]);
+        assert_eq!(h.state().views.active.schematic.selection.no_connects.len(), 1);
+        assert!(h.state().views.active.schematic.selection.wires.is_empty());
+        let moved_docs = encode_documents(moved.clone()).unwrap();
+        assert_eq!(encode_documents(pcbcraft_engine::persistence::decode_documents(&moved_docs).unwrap()).unwrap(), moved_docs);
+        h.state_mut().run("edit.undo", &json!({}));
+        h.run();
+        assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), docs);
+        h.state_mut().run("edit.redo", &json!({}));
+        h.run();
+        assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), moved_docs);
+        // Cancel a second drag, then reject a connection drop onto an unmarked pin.
+        let cancel = screen + egui::vec2(-35., 25.);
+        start_marker_drag(&mut h, screen, cancel);
+        h.key_press(Key::Escape);
+        h.run();
+        release_marker_drag(&mut h, cancel);
+        assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), moved_docs);
+        let destination = pin(&h, 1);
+        start_marker_drag(&mut h, screen, destination);
+        release_marker_drag(&mut h, destination);
+        assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), moved_docs);
+        h.key_press(Key::Delete);
+        h.run();
+        assert_eq!(h.state().session.project().unwrap().check_no_connects(0).total_markers, 0);
+        assert_eq!(h.state().session.project().unwrap().wires(), moved.wires());
+    }
+}
+
+/// Immediate Q placement, duplicate Q and Capture activation clear prior owner/segment
+/// selection and counterpart highlights, so Delete cannot act on a previously selected item.
+#[test]
+fn no_connect_activation_clears_previous_selection_and_peer_highlights() {
+    use pcbcraft_engine::schematic::{GRID_NM, Point};
+    let mut h = editor(1400., true);
+    h.state_mut().browser.open = false;
+    let terminal = h.state().session.project().unwrap().symbols()[0].terminals()[1];
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::DRAW_WIRE,
+        &json!({"from":terminal.inspect(),"to":{"x_nm":-13*GRID_NM,"y_nm":-GRID_NM},"bends":[],"expected_revision":revision}),
+    );
+    h.run();
+    click(&mut h, "View");
+    click(&mut h, "Split editor views");
+    let source = h.state().views.active.id();
+    let peer = h.state().views.hosts.values().flat_map(|host| host.layout.views()).find(|id| *id != source).unwrap();
+    let p = h.state().session.snapshot().unwrap();
+    let wire = p.wires()[0].id();
+    let midpoint = Point { x_nm: -8 * GRID_NM, y_nm: -GRID_NM };
+    let leg = schematic_canvas::LegTarget::at_model(&p, &wire, midpoint, h.state().session.revision()).unwrap();
+    h.state_mut().select_leg(leg.clone());
+    h.run();
+    assert!(!h.state().views.highlight_for(peer, &h.state().session).is_empty());
+    let canvas = h.get_by_label(&format!("Schematic canvas {}", source.0 + 1)).rect();
+    let at = h.state().views.active.camera.screen(p.symbols()[0].pins()[0], canvas);
+    h.hover_at(at);
+    h.key_press(Key::Q);
+    h.run();
+    assert!(h.state().views.active.schematic.selection.is_empty());
+    assert!(h.state().views.active.schematic.selected_leg.is_none());
+    assert!(h.state().views.highlight_for(peer, &h.state().session).is_empty());
+    let marked = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    h.state_mut().select(Selection::one_symbol(p.symbols()[0].id()));
+    h.run();
+    assert!(!h.state().views.highlight_for(peer, &h.state().session).is_empty());
+    let revision = h.state().session.revision();
+    h.hover_at(at);
+    h.key_press(Key::Q);
+    h.run();
+    assert_eq!(h.state().session.revision(), revision);
+    assert!(h.state().views.active.schematic.selection.is_empty());
+    assert!(h.state().views.highlight_for(peer, &h.state().session).is_empty());
+    h.state_mut().select_leg(leg);
+    h.run();
+    click(&mut h, "Capture");
+    click(&mut h, "Mark unused pins or wire ends (Q)");
+    assert!(h.state().views.active.schematic.selection.is_empty());
+    assert!(h.state().views.active.schematic.selected_leg.is_none());
+    assert!(h.state().views.highlight_for(peer, &h.state().session).is_empty());
+    h.key_press(Key::Escape);
+    h.run();
+    h.key_press(Key::Delete);
+    h.run();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), marked);
+}
+
+/// Native focus loss cancels an armed marker even though that frame disables canvas input;
+/// returning to the window cannot turn an ordinary click into a delayed marker placement.
+#[test]
+fn no_connect_focus_loss_cancels_before_disabled_input() {
+    let mut h = editor(1400., true);
+    h.state_mut().browser.open = false;
+    h.run();
+    let empty = h.get_by_label("Schematic canvas").rect().right_bottom() - egui::vec2(70., 70.);
+    h.hover_at(empty);
+    h.key_press(Key::Q);
+    h.run();
+    assert!(matches!(h.state().views.active.schematic.tool, Some(Tool::NoConnect { .. })));
+    let before = h.state().session.snapshot().unwrap();
+    let revision = h.state().session.revision();
+    h.event(egui::Event::WindowFocused(false));
+    h.run();
+    assert!(h.state().views.active.schematic.tool.is_none());
+    h.event(egui::Event::WindowFocused(true));
+    h.run();
+    let at = pin(&h, 0);
+    click_canvas_at(&mut h, at);
+    assert_eq!(h.state().session.project().unwrap().check_no_connects(revision).total_markers, 0);
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+    assert_eq!(h.state().session.revision(), revision);
+}
+
+/// Show on a finding from another sheet moves the whole editor there, as the Browser does:
+/// the breadcrumb and page follow the canvas, and the Browser can switch back afterwards.
+#[test]
+fn no_connect_show_on_another_sheet_moves_the_editor_like_the_browser() {
+    use crate::editor_view::DocumentTarget;
+    let painted =
+        |h: &Harness<'_, PcbApp>, text: &str| h.output().shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text == text));
+    let mut h = editor(1400., true);
+    let main = h.state().session.project().unwrap().sheet_target();
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::sheets::CREATE_SHEET, &json!({"name":"Second","expected_revision":revision}));
+    let second = h.state().session.project().unwrap().sheets().nth(1).unwrap().target;
+    let revision = h.state().session.revision();
+    h.state_mut().run(PLACE_SYMBOL, &json!({"sheet":second.id(),"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":revision}));
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    h.run();
+    assert_eq!(h.state().views.active.target(), Some(DocumentTarget::Sheet(main)));
+    h.state_mut().run_erc();
+    h.run();
+    click(&mut h, "Show R1 pin 2");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().views.active.target(), Some(DocumentTarget::Sheet(second)));
+    assert!(!h.state().views.active.schematic.selection.is_empty());
+    assert!(painted(&h, "Untitled › Second") && painted(&h, "2 / 2"));
+    click(&mut h, "Main");
+    assert_eq!(h.state().views.active.target(), Some(DocumentTarget::Sheet(main)));
+    assert!(painted(&h, "Untitled › Main") && painted(&h, "1 / 2"));
+}
+
+/// Mark J1 pin 1 with Q, leaving pins 2-4 as unconnected-pin findings.
+fn marked_editor() -> Harness<'static, PcbApp> {
+    let mut h = editor(1400., true);
+    let at = pin(&h, 0);
+    h.hover_at(at);
+    h.key_press(Key::Q);
+    h.run();
+    h.key_press(Key::Escape);
+    h.run();
+    h
+}
+
+/// Run ERC the way a person does: Analyze, then the ERC button.
+fn open_erc(h: &mut Harness<'_, PcbApp>) {
+    click(h, "Analyze");
+    click(h, "Run electrical rules check");
+}
+
+/// The ERC button runs the shared read-only check and lists the session's report: findings
+/// first, then intentional markers, under the rule title and the revision it ran on. Running it
+/// changes no project data or revision. Close keeps the report; the button always reruns.
+#[test]
+fn erc_dialog_current_state_lists_the_session_report() {
+    let mut h = marked_editor();
+    let before = h.state().session.snapshot().unwrap();
+    let revision = h.state().session.revision();
+    assert!(h.state().session.erc_report().is_none());
+    open_erc(&mut h);
+    h.get_by_label("Electrical rules check");
+    let (report, status) = h.state().session.erc_report().unwrap();
+    assert_eq!(status, pcbcraft_engine::erc::Status::Current);
+    assert_eq!(report.revision, revision);
+    let check = report.no_connect().unwrap();
+    assert_eq!((check.total_markers, check.total_findings), (1, 3));
+    h.get_by_label(&format!("Revision {revision} · No-connect and unconnected pins · Bus names and entries · Unmatched hierarchical labels"));
+    h.get_by_label("No-connect markers: 1 · Findings: 3");
+    assert!(h.query_by_label("No problems found.").is_none());
+    for pin in ["2", "3", "4", "1"] {
+        h.get_by_label(&format!("Show J1 pin {pin}"));
+    }
+    assert_eq!(h.query_all_by_label("Remove marker").count(), 1, "only the intentional marker can be removed");
+    h.get_by_label("Run again");
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+    assert_eq!(h.state().session.revision(), revision);
+    click(&mut h, "Close");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert!(Arc::ptr_eq(&report, &h.state().session.erc_report().unwrap().0), "closing keeps the report in the session");
+    open_erc(&mut h);
+    assert!(!Arc::ptr_eq(&report, &h.state().session.erc_report().unwrap().0), "the button always runs a fresh check");
+    h.get_by_label("No-connect markers: 1 · Findings: 3");
+}
+
+/// An edit while the dialog is open makes the report stale: no finding rows, navigation or
+/// removal remain, the dialog says in dim ink that the schematic changed, and Run again stays
+/// the one action, as on the board DRC card.
+#[test]
+fn erc_dialog_stale_state_hides_findings_and_offers_rerun() {
+    let mut h = marked_editor();
+    open_erc(&mut h);
+    let ran = h.state().session.revision();
+    h.state_mut().run("project.rename", &json!({"name":"Changed"}));
+    h.run();
+    assert_eq!(h.state().session.erc_report().unwrap().1, pcbcraft_engine::erc::Status::Stale);
+    h.get_by_label("The schematic changed since this check. Run again to refresh.");
+    h.get_by_label(&format!("Checked revision {ran} · current revision {}", h.state().session.revision()));
+    for gone in ["Show J1 pin 1", "Show J1 pin 2", "Remove marker", "No-connect markers: 1 · Findings: 3"] {
+        assert!(h.query_by_label(gone).is_none(), "{gone}");
+    }
+    assert!(!h.get_by_label("Run again").accesskit_node().is_disabled());
+}
+
+/// Run again from the stale state runs the check on the current revision through the same shared
+/// command, restores the rows and navigation, and still changes no project data.
+#[test]
+fn erc_dialog_rerun_refreshes_the_report_on_the_current_revision() {
+    let mut h = marked_editor();
+    open_erc(&mut h);
+    h.state_mut().run("project.rename", &json!({"name":"Changed"}));
+    h.run();
+    let changed = h.state().session.snapshot().unwrap();
+    let revision = h.state().session.revision();
+    click(&mut h, "Run again");
+    h.run();
+    let (report, status) = h.state().session.erc_report().unwrap();
+    assert_eq!((report.revision, status), (revision, pcbcraft_engine::erc::Status::Current));
+    assert!(Arc::ptr_eq(&changed, &h.state().session.snapshot().unwrap()));
+    assert!(h.query_by_label_contains("The schematic changed").is_none());
+    h.get_by_label("No-connect markers: 1 · Findings: 3");
+    h.get_by_label("Run again");
+    click(&mut h, "Show J1 pin 2");
+    assert!(matches!(h.state().dialog, Dialog::None), "navigation works again on the fresh report");
+    assert_eq!(h.state().views.active.schematic.selection.single_symbol(), Some(changed.symbols()[0].id().as_str()));
+    open_erc(&mut h);
+    h.get_by_label("Run again");
+}
+
+/// A schematic with nothing to report says so plainly instead of showing an empty list.
+#[test]
+fn erc_dialog_empty_state_says_no_problems_found() {
+    let mut app = PcbApp::default();
+    app.parts.open = false;
+    app.properties_open = false;
+    app.run("project.new", &json!({}));
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    open_erc(&mut h);
+    h.get_by_label("No-connect markers: 0 · Findings: 0");
+    h.get_by_label("No problems found.");
+    let (report, _) = h.state().session.erc_report().unwrap();
+    assert_eq!((report.total_findings, report.no_connect().unwrap().total_markers), (0, 0));
+    assert!(h.query_by_label("Remove marker").is_none());
+    h.get_by_label("Run again");
+}
+
+/// Live MCP can read the revision and findings shown in the open ERC dialog without rerunning
+/// the check or relaxing other modal refusals. An MCP rerun is what the dialog shows next;
+/// after an MCP edit both say the report is stale. `check_no_connects` is unchanged.
+#[test]
+fn erc_dialog_and_live_mcp_read_the_same_report() {
+    use pcbcraft_engine::erc;
+    let mut h = marked_editor();
+    open_erc(&mut h);
+    h.get_by_label("Electrical rules check");
+    assert!(matches!(h.state().dialog, Dialog::NoConnects(_)));
+    let (shown, _) = h.state().session.erc_report().unwrap();
+    let ctx = h.ctx.clone();
+    let call = |h: &mut Harness<'static, PcbApp>, command: &str, params: Value| {
+        let request = json!({"method":"engine.execute","params":{"command":command,"params":params,"inspect":false}});
+        let mut editor = crate::live_control::LiveEditor { app: h.state_mut(), ctx: &ctx };
+        pcbcraft_mcp::live::call_editor(&mut editor, &request)
+    };
+    let read = call(&mut h, erc::REPORT, json!({})).unwrap();
+    assert_eq!(read, json!({"revision":shown.revision,"status":"current","erc_report":serde_json::to_value(&*shown).unwrap()}));
+    assert!(Arc::ptr_eq(&shown, &h.state().session.erc_report().unwrap().0), "reading never reruns");
+    let check = &read["erc_report"]["rules"][0]["result"]["no_connect_check"];
+    let titles = read["erc_report"]["rules"].as_array().unwrap().iter().map(|rule| rule["title"].as_str().unwrap()).collect::<Vec<_>>().join(" · ");
+    h.get_by_label(&format!("Revision {} · {titles}", read["revision"]));
+    h.get_by_label(&format!("No-connect markers: {} · Findings: {}", check["total_markers"], read["erc_report"]["total_findings"]));
+    let findings = check["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 3);
+    for (finding, pin) in findings.iter().zip(["2", "3", "4"]) {
+        assert_eq!(finding["target"]["terminal"], pin);
+        assert_eq!(finding["rule"], "unconnected_pin");
+        h.get_by_label(&format!("J1 pin {pin} · Unconnected pin"));
+    }
+    assert!(matches!(h.state().dialog, Dialog::NoConnects(_)));
+    for (command, params) in [
+        ("project.rename", json!({"name":"Changed"})),
+        ("file.save", json!({})),
+        (erc::RUN, json!({})),
+        (pcbcraft_engine::no_connect::CHECK, json!({})),
+    ] {
+        let error = call(&mut h, command, params).unwrap_err();
+        assert_eq!(error.code(), "unavailable");
+        assert_eq!(
+            error.message(),
+            format!(
+                "The Electrical rules check dialog is open in window 0; close it (`dialog:no_connect_check:close`) or finish it before running `{command}`"
+            ),
+            "{command}"
+        );
+    }
+    assert_eq!(h.state().session.revision(), shown.revision);
+    assert!(Arc::ptr_eq(&shown, &h.state().session.erc_report().unwrap().0), "the modal still prevents a rerun");
+    click(&mut h, "Close");
+
+    let check = shown.no_connect().unwrap();
+    let focused = call(&mut h, pcbcraft_engine::no_connect::CHECK, json!({})).unwrap();
+    assert_eq!(focused["no_connect_check"], serde_json::to_value(check).unwrap());
+
+    let rerun = call(&mut h, erc::RUN, json!({})).unwrap();
+    let (latest, _) = h.state().session.erc_report().unwrap();
+    assert!(!Arc::ptr_eq(&shown, &latest));
+    assert_eq!(rerun["erc_report"], serde_json::to_value(&*latest).unwrap());
+    assert_eq!(rerun["erc_report"], read["erc_report"], "same revision, same bytes");
+    let source = h.state().views.active.input(&h.state().session).unwrap();
+    h.state_mut().dialog = Dialog::NoConnects(Box::new(crate::no_connect::Inspection::new(source)));
+    h.run();
+    h.get_by_label("No-connect markers: 1 · Findings: 3");
+    assert!(Arc::ptr_eq(&latest, &h.state().session.erc_report().unwrap().0), "showing the dialog reads, it does not rerun");
+    click(&mut h, "Close");
+
+    let revision = h.state().session.revision();
+    call(&mut h, "project.rename", json!({"name":"Changed"})).unwrap();
+    let stale = call(&mut h, erc::REPORT, json!({})).unwrap();
+    assert_eq!(stale, json!({"revision":h.state().session.revision(),"status":"stale","report_revision":revision,"rerun":erc::RUN}));
+    let source = h.state().views.active.input(&h.state().session).unwrap();
+    h.state_mut().dialog = Dialog::NoConnects(Box::new(crate::no_connect::Inspection::new(source)));
+    h.run();
+    h.get_by_label("The schematic changed since this check. Run again to refresh.");
+    h.get_by_label("Run again");
+    assert!(h.query_by_label("Show J1 pin 2").is_none());
+
+    h.state_mut().dialog = Dialog::About;
+    let error = call(&mut h, erc::REPORT, json!({})).unwrap_err();
+    assert_eq!(error.code(), "unavailable");
+    assert!(error.message().starts_with("The About PCBCraft dialog is open in window 0;"), "{error}");
+}
+
+/// Releasing the source view's input (focus, layout or host changes do this) at an unchanged
+/// revision leaves the report current: the dialog keeps its rows and wording, as MCP does, and
+/// Show still navigates with the view's new input.
+#[test]
+fn erc_dialog_keeps_a_current_report_when_the_view_releases_input() {
+    let mut h = marked_editor();
+    open_erc(&mut h);
+    let Dialog::NoConnects(inspection) = &h.state().dialog else { panic!("the ERC dialog is open") };
+    let view = inspection.source.view();
+    let (shown, _) = h.state().session.erc_report().unwrap();
+    h.state_mut().views.view_mut(view).unwrap().release_input();
+    h.run();
+    assert_eq!(h.state().session.erc_report().unwrap().1, pcbcraft_engine::erc::Status::Current);
+    assert!(Arc::ptr_eq(&shown, &h.state().session.erc_report().unwrap().0));
+    assert!(h.query_by_label_contains("The schematic changed").is_none());
+    h.get_by_label("No-connect markers: 1 · Findings: 3");
+    assert!(!h.get_by_label("Show J1 pin 2").accesskit_node().is_disabled());
+    click(&mut h, "Show J1 pin 2");
+    assert!(matches!(h.state().dialog, Dialog::None), "navigation uses the view's new input");
+}
+
+/// With no view able to take input, the dialog stays open with its report, says why actions
+/// are unavailable, and disables Show, Remove marker and Run again instead of vanishing.
+#[test]
+fn erc_dialog_without_a_schematic_view_disables_actions_and_stays_open() {
+    let mut h = marked_editor();
+    open_erc(&mut h);
+    let (shown, _) = h.state().session.erc_report().unwrap();
+    h.state_mut().views.active.library = Some(Default::default());
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::NoConnects(_)));
+    h.get_by_label("No-connect markers: 1 · Findings: 3");
+    h.get_by_label("Open a schematic view to navigate.");
+    for disabled in ["Show J1 pin 2", "Remove marker", "Run again"] {
+        assert!(h.get_by_label(disabled).accesskit_node().is_disabled(), "{disabled}");
+    }
+    h.get_by_label("Run again").click();
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::NoConnects(_)), "a disabled Run again leaves the dialog open");
+    assert!(Arc::ptr_eq(&shown, &h.state().session.erc_report().unwrap().0));
+}
+
+/// Tab moves through the finding rows in order, then Run again and Close; Escape closes the
+/// dialog and keeps the session's report.
+#[test]
+fn erc_dialog_keyboard_focus_moves_through_rows_then_actions() {
+    let mut h = marked_editor();
+    open_erc(&mut h);
+    let (shown, _) = h.state().session.erc_report().unwrap();
+    h.get_by_label("Show J1 pin 2").focus();
+    h.run();
+    assert!(h.get_by_label("Show J1 pin 2").is_focused());
+    for next in ["Show J1 pin 3", "Show J1 pin 4", "Show J1 pin 1", "Remove marker", "Run again", "Close"] {
+        h.key_press(Key::Tab);
+        h.run();
+        assert!(h.get_by_label(next).is_focused(), "Tab reaches {next}");
+    }
+    h.key_press(Key::Escape);
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert!(Arc::ptr_eq(&shown, &h.state().session.erc_report().unwrap().0), "Escape keeps the report");
+}
+
+/// Showing the dialog before any run says "Not run" and offers Run again.
+#[test]
+fn erc_dialog_not_run_state_offers_run_again() {
+    let mut h = marked_editor();
+    assert!(h.state().session.erc_report().is_none());
+    let source = h.state().views.active.input(&h.state().session).unwrap();
+    h.state_mut().dialog = Dialog::NoConnects(Box::new(crate::no_connect::Inspection::new(source)));
+    h.run();
+    h.get_by_label("Not run");
+    assert!(h.query_by_label_contains("No-connect markers").is_none());
+    click(&mut h, "Run again");
+    h.run();
+    assert_eq!(h.state().session.erc_report().unwrap().1, pcbcraft_engine::erc::Status::Current);
+    h.get_by_label("No-connect markers: 1 · Findings: 3");
+}
+
+/// The ERC dialog resolves component references via a single index pass and caches the built rows
+/// for the current report snapshot: steady-state frames do not rebuild rows, edits drop the cache,
+/// and Run again rebuilds it once for the new report.
+#[test]
+fn erc_dialog_caches_indexed_rows_across_frames_and_large_schematics() {
+    let mut app = PcbApp::default();
+    app.parts.open = false;
+    app.properties_open = false;
+    app.run("project.new", &json!({}));
+    for index in 0..200 {
+        let revision = app.session.revision();
+        app.run(
+            PLACE_SYMBOL,
+            &json!({"definition":"header-4","x_nm":(index % 20) * 40_000_000,"y_nm":(index / 20) * 40_000_000,"expected_revision":revision}),
+        );
+        assert!(app.message.is_none(), "{:?}", app.message);
+    }
+    for view in app.views.all_mut() {
+        view.filters_open = false;
+    }
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    open_erc(&mut h);
+    let Dialog::NoConnects(inspection) = &h.state().dialog else { panic!("the ERC dialog is open") };
+    assert_eq!(inspection.row_builds, 1);
+    assert!(inspection.has_cached_rows());
+    h.get_by_label("No-connect markers: 0 · Findings: 800");
+    h.get_by_label("J1 pin 1 · Unconnected pin");
+
+    for _ in 0..5 {
+        h.run();
+    }
+    let Dialog::NoConnects(inspection) = &h.state().dialog else { panic!("the ERC dialog stays open") };
+    assert_eq!(inspection.row_builds, 1, "steady-state frames reuse cached rows without rebuilding");
+
+    h.state_mut().run("project.rename", &json!({"name":"Changed"}));
+    h.run();
+    let Dialog::NoConnects(inspection) = &h.state().dialog else { panic!("the stale ERC dialog stays open") };
+    assert!(!inspection.has_cached_rows(), "a stale report drops cached rows");
+    assert_eq!(inspection.row_builds, 1);
+
+    click(&mut h, "Run again");
+    h.run();
+    let Dialog::NoConnects(inspection) = &h.state().dialog else { panic!("the refreshed ERC dialog stays open") };
+    assert!(inspection.has_cached_rows());
+    assert_eq!(inspection.row_builds, 2, "Run again rebuilds cached rows once for the fresh report");
+
+    for _ in 0..3 {
+        h.run();
+    }
+    let Dialog::NoConnects(inspection) = &h.state().dialog else { panic!("the refreshed ERC dialog stays open") };
+    assert_eq!(inspection.row_builds, 2);
+}
+
+/// Long ERC finding summaries that truncate in a narrow dialog reveal their full text on hover.
+#[test]
+fn erc_dialog_truncated_finding_label_shows_full_text_on_hover() {
+    let mut h = editor(300., true);
+    h.ctx.global_style_mut(|style| {
+        style.interaction.tooltip_delay = 0.0;
+        style.interaction.show_tooltips_only_when_still = false;
+    });
+    let symbol = h.state().session.project().unwrap().symbols()[0].id();
+    let revision = h.state().session.revision();
+    let long_ref = "CONNECTOR_MAIN_BOARD_HEADER_0001";
+    h.state_mut()
+        .run(pcbcraft_engine::SET_SYMBOL_FIELDS, &json!({"symbol":symbol,"reference":long_ref,"value":"Header","expected_revision":revision}));
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    h.run();
+
+    h.state_mut().run_erc();
+    h.run();
+
+    let summary = format!("{long_ref} pin 1 · Unconnected pin");
+    let painted_full = |h: &Harness<'_, PcbApp>| {
+        h.output()
+            .shapes
+            .iter()
+            .filter(|shape| matches!(&shape.shape, egui::Shape::Text(glyphs) if glyphs.galley.job.text == summary && !glyphs.galley.elided))
+            .count()
+    };
+    let painted_truncated = |h: &Harness<'_, PcbApp>| {
+        h.output()
+            .shapes
+            .iter()
+            .any(|shape| matches!(&shape.shape, egui::Shape::Text(glyphs) if glyphs.galley.job.text == summary && glyphs.galley.elided))
+    };
+    assert!(painted_truncated(&h), "long finding summary should truncate in the narrow dialog");
+    assert_eq!(painted_full(&h), 0, "full untruncated summary is not painted before hover");
+
+    let row_label = h.get_by_label(summary.as_str()).rect();
+    h.hover_at(row_label.center());
+    h.run_steps(3);
+    assert_eq!(painted_full(&h), 1, "hovering the truncated finding label shows the full summary tooltip");
+}
+
+/// Unmatched hierarchical label findings appear in the ERC dialog with Show navigation and no
+/// Remove marker action, opening the sheet that owns the label, and clear once placed on a parent.
+#[test]
+fn erc_dialog_lists_hierarchy_pairing_findings_and_navigates() {
+    use pcbcraft_engine::{
+        hierarchy::{ADD_LABEL, PLACE_SHEET},
+        sheets::CREATE_SHEET,
+    };
+    let mut app = PcbApp::default();
+    app.parts.open = false;
+    app.properties_open = false;
+    app.run("project.new", &json!({}));
+    let main = app.session.project().unwrap().sheet_target();
+    app.run(CREATE_SHEET, &json!({"name": "Sub", "expected_revision": app.session.revision()}));
+    let sub = app.session.project().unwrap().sheets().find(|sheet| sheet.name == "Sub").unwrap().target;
+    app.run(ADD_LABEL, &json!({"sheet": sub.id(), "name": "CLK", "direction": "input", "x_nm": 5_080_000, "y_nm": 2_540_000, "expected_revision": app.session.revision()}));
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    open_erc(&mut h);
+    h.get_by_label("No-connect markers: 0 · Findings: 1");
+    h.get_by_label("CLK (Sub) · Hierarchical label has no parent sheet placement");
+    assert!(h.query_by_label("Remove marker").is_none());
+    click(&mut h, "Show CLK (Sub)");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().views.active.target(), Some(crate::editor_view::DocumentTarget::Sheet(sub)));
+
+    let revision = h.state().session.revision();
+    h.state_mut().run(PLACE_SHEET, &json!({"sheet": main.id(), "child": sub.id(), "x_nm": 10_160_000, "y_nm": 0, "expected_revision": revision}));
+    h.run();
+    open_erc(&mut h);
+    h.get_by_label("No-connect markers: 0 · Findings: 0");
+    h.get_by_label("No problems found.");
+}

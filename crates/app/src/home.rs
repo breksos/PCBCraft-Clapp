@@ -1,0 +1,287 @@
+//! The Home page: open from the house button in the app bar. It replaces the ribbon and canvas
+//! while it is shown and leaves the open project, its history and any unsaved edits untouched.
+//! Document actions reuse the existing dialogs and file jobs.
+
+use egui::Ui;
+use pcbcraft_chrome::{home, menu::MenuIcon};
+
+use super::{Dialog, IN_BROWSER, PcbApp, keymap};
+
+/// What a Home row or tile asked for, applied after the page is drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Action {
+    Back,
+    New,
+    NewBoard,
+    Open,
+    #[cfg(not(target_arch = "wasm32"))]
+    ImportKiCad,
+    /// Import SVG or DXF artwork onto the open board.
+    ImportArtwork,
+    Save,
+    SaveAs,
+    CloseProject,
+    Preferences,
+    About,
+    /// Open a fresh copy of the bundled example with this stable ID.
+    OpenExample(&'static str),
+    #[cfg(not(target_arch = "wasm32"))]
+    CheckUpdates,
+    #[cfg(not(target_arch = "wasm32"))]
+    OpenRecent(usize),
+    #[cfg(not(target_arch = "wasm32"))]
+    Recovery,
+    #[cfg(not(target_arch = "wasm32"))]
+    RemoveRecent(usize),
+    #[cfg(not(target_arch = "wasm32"))]
+    ClearRecent,
+    /// Connect AI assistants, the Help row the narrow app bar gives way to. Desktop only.
+    #[cfg(not(target_arch = "wasm32"))]
+    Connect,
+}
+
+impl PcbApp {
+    /// Show Home and drop any canvas tool preview, which belongs to the hidden schematic.
+    pub(super) fn show_home(&mut self) {
+        self.home = true;
+        self.views.suspend();
+    }
+
+    /// Draw the Home page in the space below the app bar and apply the chosen action.
+    pub(super) fn home_page(&mut self, ui: &mut Ui) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.files.recent.prepare_previews(ui.ctx());
+        self.example_previews.prepare(ui.ctx());
+        let (mut navigation, mut start) = (None, None);
+        home::page(ui, |ui| self.home_navigation(ui, &mut navigation), |ui| self.home_start(ui, &mut start));
+        if let Some(action) = navigation.or(start) {
+            self.home_action(ui.ctx(), action);
+        }
+    }
+
+    /// The rail: back to the workspace, then the project and app actions with their shortcuts.
+    /// Save rows are disabled without a project or while a file job runs, like the File menu.
+    fn home_navigation(&self, ui: &mut Ui, action: &mut Option<Action>) {
+        if home::back_to(ui, self.session.project().map(|project| project.name.as_str())).clicked() {
+            *action = Some(Action::Back);
+        }
+        let key = |id| if IN_BROWSER { String::new() } else { self.keymap.display_or_empty(id) };
+        let file_ready = !self.files.busy();
+        let can_save = self.can_save_project();
+        let mut rows = vec![
+            ("home:start", "Start", String::new(), true, None),
+            ("home:new", "New Project", key(keymap::FILE_NEW), self.session.available("project.new"), Some(Action::New)),
+            ("home:open", "Open…", key(keymap::FILE_OPEN), file_ready, Some(Action::Open)),
+        ];
+        if IN_BROWSER {
+            rows.push(("home:save", "Download Project…", String::new(), can_save, Some(Action::Save)));
+        } else {
+            rows.push(("home:save", "Save", key(keymap::FILE_SAVE), can_save, Some(Action::Save)));
+            rows.push(("home:save_as", "Save As…", key(keymap::FILE_SAVE_AS), can_save, Some(Action::SaveAs)));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        rows.insert(3, ("home:import_kicad", "Import…", String::new(), file_ready, Some(Action::ImportKiCad)));
+        let can_import_artwork = self.can_import_artwork();
+        let artwork_row = if IN_BROWSER { 3 } else { 4 };
+        rows.insert(artwork_row, ("home:import_artwork", "Import Artwork…", String::new(), can_import_artwork, Some(Action::ImportArtwork)));
+        let first_save = artwork_row + 1;
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.session.project().is_none() {
+            rows.push(("home:recovery", "Recover unsaved work…", String::new(), file_ready, Some(Action::Recovery)));
+        }
+        rows.push(("home:close_project", "Close Project", String::new(), self.can_close_document(), Some(Action::CloseProject)));
+        let first_app = rows.len();
+        rows.push(("home:preferences", "Preferences", self.keymap.display_or_empty(keymap::FILE_PREFERENCES), true, Some(Action::Preferences)));
+        rows.push(("home:about", "About PCBCraft", String::new(), true, Some(Action::About)));
+        #[cfg(not(target_arch = "wasm32"))]
+        rows.push(("home:check_updates", "Check for Updates…", String::new(), true, Some(Action::CheckUpdates)));
+        #[cfg(not(target_arch = "wasm32"))]
+        rows.push(("home:connect", "Connect AI assistants…", String::new(), true, Some(Action::Connect)));
+        for (index, (id, label, shortcut, enabled, picked)) in rows.into_iter().enumerate() {
+            if index == first_save || index == first_app {
+                home::separator(ui);
+            }
+            let row = home::nav_row(ui, id, label, &shortcut, picked.is_none(), enabled);
+            if picked == Some(Action::ImportArtwork) {
+                pcbcraft_chrome::automation::publish_enabled(ui, &row, id, enabled);
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if matches!(picked, Some(Action::ImportKiCad | Action::Recovery)) {
+                pcbcraft_chrome::automation::publish_enabled(ui, &row, id, enabled);
+            }
+            if row.clicked() {
+                *action = picked;
+            }
+        }
+    }
+
+    /// The Start section: project actions, desktop history from successful file jobs, then the
+    /// bundled examples, so a returning user's recent work stays at the top.
+    fn home_start(&self, ui: &mut Ui, action: &mut Option<Action>) {
+        home::heading(ui, "Start", "Create a schematic or PCB, or open a saved project.");
+        let open_caption = if IN_BROWSER {
+            "Choose a .pc project file".to_owned()
+        } else if let Some(shortcut) = self.keymap.display_for(keymap::FILE_OPEN) {
+            format!("Choose project.json or a .pc file ({shortcut})")
+        } else {
+            "Choose project.json or a .pc file".to_owned()
+        };
+        let tiles = [
+            (
+                "home:new_tile",
+                MenuIcon::New,
+                "New Schematic",
+                "Start an empty schematic".to_owned(),
+                true,
+                self.session.available("project.new"),
+                Action::New,
+            ),
+            (
+                "home:new_board_tile",
+                MenuIcon::NewBoard,
+                "New PCB",
+                "Start an empty PCB".to_owned(),
+                false,
+                self.session.available("project.new"),
+                Action::NewBoard,
+            ),
+            ("home:open_tile", MenuIcon::Open, "Open Project", open_caption, false, !self.files.busy(), Action::Open),
+        ];
+        home::section(ui, "New", |ui| {
+            home::action_grid(ui, "home_new", tiles.len(), |ui, index, width| {
+                let Some((id, icon, label, caption, primary, enabled, picked)) = tiles.get(index) else { return };
+                let tile = home::Tile { icon: *icon, label, caption, primary: *primary, enabled: *enabled };
+                if home::action_tile(ui, id, width, tile).clicked() {
+                    *action = Some(*picked);
+                }
+            });
+        });
+        #[cfg(not(target_arch = "wasm32"))]
+        home::section(ui, "Recent projects", |ui| {
+            let entries = self.files.recent.entries();
+            if entries.is_empty() {
+                home::empty_recents(ui);
+                return;
+            }
+            home::grid(ui, "recent_projects", entries.len(), |ui, index, width| {
+                let Some(entry) = entries.get(index) else { return };
+                let path = entry.path.to_string_lossy();
+                let preview = self.files.recent.preview(&entry.path);
+                let state = match preview {
+                    Some(Some(preview)) if preview.is_empty() => home::PreviewState::Empty,
+                    Some(Some(_)) => home::PreviewState::Ready,
+                    Some(None) => home::PreviewState::Unavailable,
+                    None => home::PreviewState::Loading,
+                };
+                let card = home::RecentCard { title: &entry.name, path: &path, enabled: !self.files.busy(), preview: state };
+                let picked = home::recent_card(ui, &path, width, card, |painter, rect| {
+                    if let Some(Some(preview)) = preview {
+                        preview.paint(painter, rect, self.preferences.paper());
+                    }
+                });
+                if picked.open {
+                    *action = Some(Action::OpenRecent(index));
+                } else if picked.remove {
+                    *action = Some(Action::RemoveRecent(index));
+                }
+            });
+            if home::clear_recents(ui).clicked() {
+                *action = Some(Action::ClearRecent);
+            }
+        });
+        self.home_examples(ui, action);
+    }
+
+    /// Example project cards with their preferred project previews. Each card is the live target
+    /// `home:example:<id>`, disabled like Open Project while a file job runs.
+    fn home_examples(&self, ui: &mut Ui, action: &mut Option<Action>) {
+        let examples = &crate::example_projects::EXAMPLES;
+        home::section(ui, "Example projects", |ui| {
+            home::grid(ui, "example_projects", examples.len(), |ui, index, width| {
+                let Some(example) = examples.get(index) else { return };
+                let preview = self.example_previews.preview(example.id);
+                let state = match preview {
+                    Some(Some(preview)) if preview.is_empty() => home::PreviewState::Empty,
+                    Some(Some(_)) => home::PreviewState::Ready,
+                    Some(None) => home::PreviewState::Unavailable,
+                    None => home::PreviewState::Loading,
+                };
+                let card = home::ExampleCard { title: example.title, description: example.description, enabled: !self.files.busy(), preview: state };
+                let picked = home::example_card(ui, &example.target(), width, card, |painter, rect| {
+                    if let Some(Some(preview)) = preview {
+                        preview.paint(painter, rect, self.preferences.paper());
+                    }
+                });
+                if picked.clicked() {
+                    *action = Some(Action::OpenExample(example.id));
+                }
+            });
+        });
+    }
+
+    /// Start opening a fresh copy of the bundled example `id` after the unsaved-changes decision.
+    /// An unknown ID or a file job that is already running reports in the status bar and leaves
+    /// the open project and Home as they were.
+    pub(super) fn begin_example_open(&mut self, id: &str, ctx: &egui::Context) {
+        self.file_notice = None;
+        self.message = match crate::example_projects::find(id) {
+            Some(example) => self.files.open_example(example, self.session.revision(), ctx).err(),
+            None => Some(format!("There is no example project `{id}`.")),
+        };
+    }
+
+    /// Apply a Home action. New opens an Untitled project in the workspace at once. Open and the
+    /// example cards keep Home up until the project is opened, so cancelling returns to it; saving
+    /// returns to the workspace like SolidCraft's start page. Example and recent cards ask about
+    /// unsaved changes first and are ignored while a file job runs.
+    fn home_action(&mut self, ctx: &egui::Context, action: Action) {
+        match action {
+            Action::Back => self.home = false,
+            Action::New => self.new_project(ctx),
+            Action::NewBoard => self.unless_unsaved(super::unsaved::Then::NewBoard, ctx),
+            Action::Open => self.open_project_file(ctx),
+            #[cfg(not(target_arch = "wasm32"))]
+            Action::ImportKiCad => self.request_kicad_import(ctx),
+            Action::ImportArtwork => self.open_artwork_import(),
+            Action::Save => {
+                self.home = false;
+                self.primary_save(ctx);
+            }
+            Action::SaveAs => {
+                self.home = false;
+                self.dialog = Dialog::SaveEncoding;
+            }
+            Action::Preferences => self.open_preferences(),
+            Action::CloseProject => self.message = self.request_close_document(ctx).err(),
+            Action::About => self.dialog = Dialog::About,
+            Action::OpenExample(id) => {
+                if !self.files.busy() {
+                    self.unless_unsaved(super::unsaved::Then::OpenExample(id), ctx);
+                }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Action::CheckUpdates => self.help_action(super::Help::CheckUpdates),
+            #[cfg(not(target_arch = "wasm32"))]
+            Action::OpenRecent(index) => {
+                if !self.files.busy()
+                    && let Some(entry) = self.files.recent.entries().get(index)
+                {
+                    self.unless_unsaved(super::unsaved::Then::OpenRecent(entry.path.clone()), ctx);
+                }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Action::RemoveRecent(index) => {
+                if let Some(entry) = self.files.recent.entries().get(index) {
+                    let path = entry.path.clone();
+                    self.files.recent.remove(&path);
+                }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Action::ClearRecent => self.files.recent.clear(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Action::Connect => self.dialog = Dialog::LocalMcp { error: None, copied: false },
+            #[cfg(not(target_arch = "wasm32"))]
+            Action::Recovery => self.open_recovery_offer(ctx),
+        }
+    }
+}
