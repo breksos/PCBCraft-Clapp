@@ -1,0 +1,89 @@
+name: Clapp
+
+# Tests the clapp's own programs, builds PCBCraft for Windows x64, packs it as a Clatch app
+# (clapp/pack.ps1), smoke-tests the packaged agent CLI and uploads the .clapp. GitHub-hosted
+# runners only. Unsigned. macOS is not built: clapp/pack.ps1 packs Windows only.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: clapp-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  windows:
+    name: windows-x64
+    runs-on: windows-latest
+    timeout-minutes: 180
+    steps:
+      - name: Use Git for Windows checkout line endings
+        run: git config --global core.autocrlf true
+
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: clapp-windows-x64
+          cache-on-failure: true
+
+      # Every dependency must resolve with no credentials.
+      - name: Fetch locked dependencies
+        run: cargo fetch --locked
+
+      # The window's launcher link and the agent CLI, including the check that the CLI's manual
+      # lists exactly the verbs clatch.json declares. Release profile so the pack build reuses it.
+      - name: Test the clapp programs
+        run: cargo test --release --locked -p pcbcraft -p pcbcraft-agent --bins
+
+      - name: Build and pack the .clapp
+        id: pack
+        shell: pwsh
+        run: |
+          ./clapp/pack.ps1
+          $file = Get-ChildItem clapp/out -Filter *.clapp | Select-Object -First 1
+          if (-not $file) { throw 'no .clapp was produced' }
+          "name=$($file.Name)" >> $env:GITHUB_OUTPUT
+          "path=$($file.FullName)" >> $env:GITHUB_OUTPUT
+
+      - name: Smoke-test the packaged agent CLI
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $manifest = Get-Content clapp/pkg/clatch.json -Raw | ConvertFrom-Json
+          $bin = "clapp/pkg/$($manifest.connector.cliBin).exe"
+          Write-Host "cliBin: $bin"
+          # The manual must start, which also proves the exe's imports resolve.
+          $help = & $bin help | Out-String
+          if ($LASTEXITCODE -ne 0) { throw "help exited $LASTEXITCODE" }
+          Write-Host $help
+          foreach ($command in $manifest.connector.commands) {
+            if ($help -notmatch "(?m)^\s+$([regex]::Escape($command.name))\b") { throw "help does not list $($command.name)" }
+          }
+          # With no window running, status must fail with the app's own sentence: the CLI
+          # got as far as looking for the window.
+          $env:CLATCH_DATA_DIR = Join-Path $env:RUNNER_TEMP 'empty-data'
+          $status = & $bin status 2>&1 | Out-String
+          if ($LASTEXITCODE -eq 0) { throw 'status succeeded with no window running' }
+          if ($status -notmatch 'is not running') { throw "unexpected status output: $status" }
+          Write-Host $status
+          Get-ChildItem clapp/pkg -Recurse -File | ForEach-Object { $_.FullName.Substring($PWD.Path.Length + 1) }
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: ${{ steps.pack.outputs.name }}
+          path: ${{ steps.pack.outputs.path }}
+          if-no-files-found: error
+          compression-level: 0
