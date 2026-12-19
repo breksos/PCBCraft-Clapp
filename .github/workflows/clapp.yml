@@ -80,6 +80,8 @@ jobs:
           if ($status -notmatch 'is not running') { throw "unexpected status output: $status" }
           Write-Host $status
           Get-ChildItem clapp/pkg -Recurse -File | ForEach-Object { $_.FullName.Substring($PWD.Path.Length + 1) }
+          # status failed on purpose above; do not let its exit code decide the step.
+          exit 0
 
       - uses: actions/upload-artifact@v5
         with:
