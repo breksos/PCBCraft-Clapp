@@ -11,6 +11,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+pcbcraft-cli = { path = "../pcbcraft-cli" }
 pcbcraft-app = { workspace = true }
 eframe = { workspace = true }
 pcbcraft-storage = { workspace = true }
