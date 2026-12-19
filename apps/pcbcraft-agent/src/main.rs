@@ -41,7 +41,8 @@ usage: pcbcraft <command> [arguments]
   check [erc|drc]                 run the electrical and design rules checks (both by default)
   add <symbol> <x> <y> [--value TEXT] [--sheet NAME]
                                   place a new symbol from the library on the schematic
-  place <REF> <x> <y>             put an unplaced part's assigned footprint on the board
+  place <REF> <x> <y> [--rotate DEG] [--side front|back]
+                                  put an unplaced part's assigned footprint on the board
   move <REF> <x> <y> [--rotate DEG] [--side front|back]
                                   move, turn or flip a footprint on the board
   move <REF> <x> <y> --schematic [--rotate DEG]

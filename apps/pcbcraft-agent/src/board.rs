@@ -452,7 +452,8 @@ pub fn add(mut args: Args) -> Result<String, String> {
     Ok(format!("placed {} on the schematic as {}; revision {}", text(&item["key"]["id"]), added.join(", "), after.revision()))
 }
 
-/// Put an unplaced part's assigned footprint on the board.
+/// Put an unplaced part's assigned footprint on the board, optionally turned and on a chosen side.
+/// The app refuses a placement that would short different nets, and the refusal is shown as it is.
 pub fn place(mut args: Args) -> Result<String, String> {
     let reference = args.next("a part such as R1")?;
     let x = nanometres("x", &args.next("x in millimetres")?)?;
@@ -464,7 +465,14 @@ pub fn place(mut args: Args) -> Result<String, String> {
     if project.footprint(component).is_some() {
         return Err(format!("{reference} is on the board already: `pcbcraft move` it"));
     }
-    window.run("pcb.place_assigned_footprint", json!({"component": component, "x_nm": x, "y_nm": y, "expected_revision": project.revision()}))?;
+    let mut params = json!({"component": component, "x_nm": x, "y_nm": y, "expected_revision": project.revision()});
+    if let Some(rotation) = rotation {
+        params["rotation"] = json!(rotation);
+    }
+    if let Some(side) = side {
+        params["side"] = json!(side);
+    }
+    window.run("pcb.place_assigned_footprint", params)?;
     Ok(format!("placed {reference} on the board; revision {}", window.revision()?))
 }
 
