@@ -2,7 +2,7 @@ name: Clapp
 
 # Tests the clapp's own programs, builds PCBCraft for Windows x64, packs it as a Clatch app
 # (clapp/pack.ps1), smoke-tests the packaged agent CLI and uploads the .clapp. GitHub-hosted
-# runners only. Unsigned. macOS is not built: clapp/pack.ps1 packs Windows only.
+# runners only. Unsigned. Windows only: the macOS clapps are built by clapp-macos.yml.
 on:
   push:
     branches: [main]

@@ -24,3 +24,6 @@ tools/performance/baselines/extended/*.log -text
 tools/performance/baselines/extended/*.txt -text
 # Membership-history evidence includes hashes of its runner and metadata as well as raw samples.
 tools/performance/baselines/part-groups/** -text
+
+# The macOS packer runs on macOS: LF only.
+clapp/*.sh text eol=lf
