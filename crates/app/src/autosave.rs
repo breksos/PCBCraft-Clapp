@@ -273,6 +273,18 @@ impl PcbApp {
         }
     }
 
+    /// Whether the recovery entry of the open project holds all of its unsaved work: a healthy
+    /// recorder for this project and history root whose queued edits reached the disk just now.
+    /// Any fault, a retiring or obsolete recorder, or a failed flush answers no.
+    pub(crate) fn recovery_holds_unsaved_work(&self) -> bool {
+        let Some(recorder) = self.autosave.recorder.as_ref() else { return false };
+        let current = self.session.project().map(|project| (project.id(), self.session.history_root_revision()));
+        current == Some((recorder.id, recorder.root))
+            && !recorder.obsolete.load(Ordering::Relaxed)
+            && recorder.writer.fault().is_none()
+            && recorder.writer.sync().is_ok()
+    }
+
     #[cfg(test)]
     pub(crate) fn recovery_entry(&self) -> Option<(PathBuf, String)> {
         self.autosave.recorder.as_ref().map(|recorder| (recorder.writer.dir().to_path_buf(), recorder.writer.id().to_owned()))

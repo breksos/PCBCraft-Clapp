@@ -22,3 +22,8 @@ serde_json = { workspace = true }
 
 [dev-dependencies]
 winit = { version = "=0.30.13", default-features = false, features = ["x11", "wayland", "rwh_06"] }
+
+[features]
+# The development hatch: with it, CLATCH_STANDALONE=1 runs the window without Clatch. Not in
+# `default`, and the packed clapp is built without it, so a shipped package never runs bare.
+standalone = ["clapp-pipe/standalone"]

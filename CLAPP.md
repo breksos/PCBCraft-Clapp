@@ -37,3 +37,20 @@ editor; `tools [word]` lists them.
 
 Both package `pcbcraft` and `pcbcraft-agent` (release profile, default features) with the licence
 files, then smoke-test the packed CLI. Nothing is published.
+
+## Launch and shutdown
+
+- To start the window by hand for development, build with the off-by-default feature and set the
+  variable: `cargo run -p pcbcraft --features standalone` with `CLATCH_STANDALONE=1` (and
+  `CLATCH_DATA_DIR` set to a scratch folder). The packed clapp is built without the feature.
+- Every launch that opens a window goes through `clatch_init` (`apps/pcbcraft/src/clatch.rs`):
+  started by Clatch it connects to the launcher; with `CLATCH_STANDALONE=1` it runs without one
+  (data in an absolute `CLATCH_DATA_DIR` when set); otherwise it asks Clatch to start the app and
+  exits, and when Clatch cannot be started it says so and exits with an error instead of opening
+  an ordinary window. `--help`, `-h`, usage errors and `pcbcraft --cli` open no window and never
+  need Clatch. `clatch run` starts the app with no arguments, so a project path given to a bare
+  launch is not passed on.
+- When Clatch asks the app to end (`app.shutdown`, or its pipe dropping), unsaved work that the
+  recovery entry holds stays in that entry (in the data folder, never over the person's file) and
+  the app closes without a question. If recovery does not hold it (recovery off, a recorder
+  fault, a library editor's unsaved edits, a running file job), the normal Save question stays.

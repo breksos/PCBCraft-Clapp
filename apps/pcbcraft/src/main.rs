@@ -96,26 +96,18 @@ fn main() -> std::process::ExitCode {
 /// a live MCP connection file skips the splash and starts that connection.
 fn desktop() -> eframe::Result {
     let mut argv: Vec<OsString> = std::env::args_os().collect();
-    // Before any other thread runs (`clatch::connect`).
-    let clatch = if argv.get(1).is_some_and(|arg| arg == clatch::APP_MODE) {
+    // Clatch starts the window as `pcbcraft app`; the word only says so and names no project.
+    if argv.get(1).is_some_and(|arg| arg == clatch::APP_MODE) {
         argv.remove(1);
-        match clatch::connect() {
-            Ok(link) => Some(link),
-            Err(error) => {
-                eprintln!("{error}");
-                std::process::exit(1);
-            }
-        }
-    } else {
-        None
-    };
-    // Usage errors exit before the window is created, so a mistyped command line never opens one.
+    }
+    // Help and usage errors open no window, so they need no Clatch and never reach it.
     if argv.len() == 2 && (argv[1] == "--help" || argv[1] == "-h") {
         println!(
             "{USAGE}\n  --log-level LEVEL  stderr (default warn)\n  --log-file LEVEL   Local rotating log (default off)\nLevels: off, error, warn, info, debug, trace"
         );
         return Ok(());
     }
+    // Usage errors exit before the window is created, so a mistyped command line never opens one.
     let mut startup = match startup_options(argv) {
         Ok(project) => project,
         Err(usage) => {
@@ -123,14 +115,25 @@ fn desktop() -> eframe::Result {
             std::process::exit(2);
         }
     };
+    // Every launch that opens a window goes through Clatch, before any other thread runs.
+    let launched = match clatch::start() {
+        Ok(launched) => launched,
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+    };
+    let clatch = launched.link;
     let mut options = native_options();
     // Under Clatch, the launcher's folder holds everything the app writes, the diagnostics log included.
     let mut storage = eframe::storage_dir(STORAGE_NAME);
+    if let Some(dir) = launched.data_dir {
+        // Settings, recovery copies and caches live in the folder Clatch gave this app.
+        pcbcraft_storage::recovery::set_data_dir(dir.clone());
+        options.persistence_path = Some(dir.join("app.ron"));
+        storage = Some(dir);
+    }
     if let Some(link) = &clatch {
-        // Settings, recovery copies and caches live in the launcher's folder for this app.
-        pcbcraft_storage::recovery::set_data_dir(link.data_dir().to_path_buf());
-        options.persistence_path = Some(link.data_dir().join("app.ron"));
-        storage = Some(link.data_dir().to_path_buf());
         startup.connection_file = Some(link.connection_file());
     }
     let _diagnostics = pcbcraft_app::diagnostics::start(storage, startup.stderr, startup.file);

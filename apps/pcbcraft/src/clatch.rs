@@ -39,17 +39,53 @@ pub struct Link {
     window: Arc<OnceLock<egui::Context>>,
 }
 
-/// Connect to the launcher for an app started with [`APP_MODE`]. Started that way by anyone else,
-/// it has the launcher start the app and ends this process. Call it before any other thread runs:
-/// the token the launcher passed is taken out of the environment.
-pub fn connect() -> Result<Link, String> {
-    if clapp_pipe::clatch_init(APP_ID).map_err(|error| error.to_string())? {
+/// What Clatch gave this launch.
+pub struct Launched {
+    /// The launcher's control pipe: present when Clatch started the app, absent in a development
+    /// run (`CLATCH_STANDALONE=1`).
+    pub link: Option<Link>,
+    /// The folder for everything the app keeps: the launcher's own, or in a development run the
+    /// absolute `CLATCH_DATA_DIR` when one is set (otherwise the app's ordinary folder).
+    pub data_dir: Option<PathBuf>,
+}
+
+/// The one plain sentence for a launch Clatch could not take over.
+fn needs_clatch(error: &str) -> String {
+    format!("PCBCraft runs under Clatch, which could not be started ({error}): install Clatch and open PCBCraft from there.")
+}
+
+/// The profile folder a development run keeps its data in: `CLATCH_DATA_DIR`, when it is an
+/// absolute path.
+fn standalone_data_dir(value: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    value.map(PathBuf::from).filter(|dir| dir.is_absolute())
+}
+
+/// Start the window's side of Clatch, for every launch that opens a window. Started by Clatch it
+/// connects to the launcher; with `CLATCH_STANDALONE=1` it goes on without one; started any other
+/// way it has the launcher start the app and ends this process, and when the launcher cannot be
+/// started that is an error, never an ordinary window. Call it before any other thread runs: the
+/// token the launcher passed is taken out of the environment.
+pub fn start() -> Result<Launched, String> {
+    if clapp_pipe::clatch_init(APP_ID).map_err(|error| needs_clatch(&error.to_string()))? {
         std::process::exit(0);
     }
-    let data_dir = std::env::var_os("CLATCH_DATA_DIR").map(PathBuf::from).filter(|dir| dir.is_absolute());
+    let Some(identity) = clapp_pipe::Identity::from_env() else {
+        let data_dir = standalone_data_dir(std::env::var_os("CLATCH_DATA_DIR"));
+        if let Some(dir) = &data_dir {
+            std::fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+        }
+        return Ok(Launched { link: None, data_dir });
+    };
+    let link = connect(identity)?;
+    let data_dir = Some(link.data_dir().to_path_buf());
+    Ok(Launched { link: Some(link), data_dir })
+}
+
+/// Connect to the launcher that started this app.
+fn connect(identity: clapp_pipe::Identity) -> Result<Link, String> {
+    let data_dir = standalone_data_dir(std::env::var_os("CLATCH_DATA_DIR"));
     let data_dir = data_dir.ok_or("Clatch gave no data folder (CLATCH_DATA_DIR)")?;
     std::fs::create_dir_all(&data_dir).map_err(|error| format!("{}: {error}", data_dir.display()))?;
-    let identity = clapp_pipe::Identity::from_env().ok_or("Clatch gave no address to connect to")?;
     let (reports, outgoing) = unbounded_channel();
     let link = Link { data_dir, reports, quit: Arc::default(), window: Arc::default() };
     let (connected, handshake) = sync_channel(1);
@@ -145,5 +181,49 @@ impl Link {
         if let Some(ctx) = self.window.get() {
             ctx.request_repaint();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    fn manifest() -> Value {
+        serde_json::from_str(include_str!("../../../clapp/clatch.json")).unwrap_or_default()
+    }
+
+    /// A signal the app sends must be declared with the same id and type, or the launcher drops it;
+    /// one declared and never sent is a promise the agent waits on.
+    #[test]
+    fn the_signals_sent_are_the_signals_the_manifest_declares() {
+        let mut declared = manifest()["connector"]["signals"].as_array().cloned().unwrap_or_default();
+        let mut sent: Vec<Value> = super::signals().iter().map(|signal| json!(signal)).collect();
+        declared.sort_by_key(|signal| signal["id"].to_string());
+        sent.sort_by_key(|signal| signal["id"].to_string());
+        assert_eq!(sent, declared);
+    }
+
+    /// The id the app registers under and the argument Clatch starts it with are the manifest's.
+    #[test]
+    fn the_app_registers_under_the_manifest_id() {
+        let manifest = manifest();
+        assert_eq!(manifest["id"], json!(super::APP_ID));
+        assert_eq!(manifest["launch"]["args"], json!([super::APP_MODE]));
+    }
+
+    /// A development run keeps its data in `CLATCH_DATA_DIR` only when that is an absolute path.
+    #[test]
+    fn a_standalone_run_uses_only_an_absolute_data_folder() {
+        let absolute = std::env::temp_dir();
+        assert_eq!(super::standalone_data_dir(Some(absolute.clone().into_os_string())), Some(absolute));
+        assert_eq!(super::standalone_data_dir(Some("relative/folder".into())), None);
+        assert_eq!(super::standalone_data_dir(None), None);
+    }
+
+    /// A launch Clatch cannot take over ends with one plain sentence that names the way out.
+    #[test]
+    fn a_failed_handoff_is_one_plain_sentence() {
+        let message = super::needs_clatch("not found");
+        assert!(message.contains("runs under Clatch") && message.contains("not found") && !message.contains('\n'));
     }
 }

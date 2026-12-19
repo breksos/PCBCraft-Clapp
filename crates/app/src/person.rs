@@ -74,9 +74,25 @@ impl PcbApp {
         });
     }
 
-    /// Close as Quit does when the listener asked for it.
+    /// End the app when the launcher asked for it (or is gone). Unsaved work that the recovery
+    /// entry holds is kept there, never over the person's own file, and the app exits without a
+    /// question, because nobody is at the window to answer it. Anything recovery does not hold
+    /// (a library editor's edits, a running file job, a recorder fault) keeps the normal Quit
+    /// question.
     pub(crate) fn person_quit(&mut self, ctx: &egui::Context) {
-        if self.person.as_ref().is_some_and(|person| person.quit.swap(false, Ordering::AcqRel)) {
+        if !self.person.as_ref().is_some_and(|person| person.quit.swap(false, Ordering::AcqRel)) {
+            return;
+        }
+        let covered = self.files.dirty(&self.session)
+            && !self.files.busy()
+            && !self.library_editors.unsaved()
+            && !self.library_editors.busy()
+            && self.recovery_holds_unsaved_work();
+        if covered {
+            self.close_keeps_recovery = true;
+            self.close_allowed = true;
+            ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
+        } else {
             self.request_project_close(ctx);
         }
     }

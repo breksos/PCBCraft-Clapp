@@ -979,3 +979,48 @@ fn timed_save_holds_back_on_legacy_split_folder_until_explicit_save() {
         eframe::App::on_exit(h.state_mut());
     }
 }
+
+/// Start a dirty untitled project in a window that listens to a launcher, and give the launcher's
+/// quit flag. `minutes` is the recovery snapshot interval (0 is Off).
+fn launched_with_unsaved_work(recovery: &Path, minutes: u8) -> (Harness<'static, PcbApp>, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    let mut h = harness();
+    h.state_mut().autosave.dir = Some(recovery.to_path_buf());
+    let ctx = h.ctx.clone();
+    h.state_mut().run_window_command(&ctx, "app.set_preferences", &json!({"autosave_minutes": minutes})).unwrap();
+    h.state_mut().start_new_project();
+    run_at(&mut h, 1.0);
+    place(&mut h, 0);
+    run_at(&mut h, 2.0);
+    let quit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    h.state_mut().listen_to_person(Box::new(|_, _| {}), quit.clone());
+    assert!(h.state().files.dirty(&h.state().session));
+    (h, quit)
+}
+
+/// The launcher's request to end the app, with every unsaved change held by the recovery entry,
+/// closes without the Save question and leaves the entry for the next start.
+#[test]
+fn the_launcher_ends_the_app_without_a_question_when_recovery_holds_the_work() {
+    let work = tempfile::tempdir().unwrap();
+    let (mut h, quit) = launched_with_unsaved_work(work.path(), 5);
+    assert!(h.state().recovery_entry().is_some());
+    quit.store(true, std::sync::atomic::Ordering::Release);
+    let ctx = h.ctx.clone();
+    h.state_mut().person_quit(&ctx);
+    assert!(h.state().close_allowed && h.state().close_keeps_recovery);
+    assert!(matches!(h.state().dialog, crate::Dialog::None), "no question is asked");
+    eframe::App::on_exit(h.state_mut());
+    assert!(file_names(work.path()).iter().any(|name| name.ends_with(".pc")), "the recovery entry is kept");
+}
+
+/// With recovery off nothing holds the unsaved work, so the launcher's request still asks.
+#[test]
+fn the_launcher_still_asks_when_recovery_does_not_hold_the_work() {
+    let work = tempfile::tempdir().unwrap();
+    let (mut h, quit) = launched_with_unsaved_work(work.path(), 0);
+    assert!(h.state().recovery_entry().is_none());
+    quit.store(true, std::sync::atomic::Ordering::Release);
+    let ctx = h.ctx.clone();
+    h.state_mut().person_quit(&ctx);
+    assert!(!h.state().close_allowed && h.state().windows.quit_requested, "the normal Quit path, with its question, runs");
+}

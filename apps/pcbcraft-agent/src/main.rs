@@ -284,6 +284,19 @@ mod tests {
         assert_eq!(listed, declared);
     }
 
+    /// Every declared verb has an arm in the command runner, so a granted verb is never "unknown command".
+    /// (Running the verbs would act on any PCBCraft window open on the machine, so the test reads the dispatch.)
+    #[test]
+    fn every_declared_verb_is_dispatched() {
+        let manifest: Value = serde_json::from_str(include_str!("../../../clapp/clatch.json")).unwrap_or_default();
+        let source = include_str!("main.rs");
+        let dispatch = &source[source.find("match command.as_str()").unwrap_or_default()..];
+        for command in manifest["connector"]["commands"].as_array().into_iter().flatten().filter_map(|command| command["name"].as_str()) {
+            let arm = [format!("\"{command}\" =>"), format!("\"{command}\" |"), format!("| \"{command}\"")];
+            assert!(arm.iter().any(|arm| dispatch.contains(arm.as_str())), "`{command}` is declared in clatch.json but not dispatched");
+        }
+    }
+
     #[test]
     fn relative_paths_are_made_whole_and_other_arguments_kept() {
         let mut values = json!({"path": "a.pc", "name": "a.pc"}).as_object().cloned().unwrap_or_default();
