@@ -23,7 +23,7 @@ jobs:
   windows:
     name: windows-x64
     runs-on: windows-latest
-    timeout-minutes: 180
+    timeout-minutes: 300
     steps:
       - name: Use Git for Windows checkout line endings
         run: git config --global core.autocrlf true
@@ -47,6 +47,13 @@ jobs:
       # lists exactly the verbs clatch.json declares. Release profile so the pack build reuses it.
       - name: Test the clapp programs
         run: cargo test --release --locked -p pcbcraft -p pcbcraft-agent --bins
+
+      # The tests of the clapp's changes inside the app's own crates, and that the development build compiles.
+      - name: Test the clapp's changes in the app
+        shell: bash
+        run: |
+          cargo test --release --locked -p pcbcraft-app --lib -- autosave person
+          cargo check --release --locked -p pcbcraft --features standalone
 
       - name: Build and pack the .clapp
         id: pack
