@@ -452,12 +452,19 @@ pub fn add(mut args: Args) -> Result<String, String> {
     Ok(format!("placed {} on the schematic as {}; revision {}", text(&item["key"]["id"]), added.join(", "), after.revision()))
 }
 
+/// `--rotate`, in whole degrees.
+fn rotation(args: &mut Args) -> Result<Option<u16>, String> {
+    args.option("rotate").map(|r| r.parse::<u16>().ok().filter(|r| *r < 360).ok_or(format!("--rotate {r:?} is not 0 to 359"))).transpose()
+}
+
 /// Put an unplaced part's assigned footprint on the board, optionally turned and on a chosen side.
 /// The app refuses a placement that would short different nets, and the refusal is shown as it is.
 pub fn place(mut args: Args) -> Result<String, String> {
     let reference = args.next("a part such as R1")?;
     let x = nanometres("x", &args.next("x in millimetres")?)?;
     let y = nanometres("y", &args.next("y in millimetres")?)?;
+    let rotation = rotation(&mut args)?;
+    let side = args.option("side");
     args.finish()?;
     let mut window = Window::connect()?;
     let project = Project::read(&mut window)?;
@@ -481,8 +488,7 @@ pub fn move_part(mut args: Args) -> Result<String, String> {
     let reference = args.next("a part such as R1")?;
     let x = nanometres("x", &args.next("x in millimetres")?)?;
     let y = nanometres("y", &args.next("y in millimetres")?)?;
-    let rotation =
-        args.option("rotate").map(|r| r.parse::<u16>().ok().filter(|r| *r < 360).ok_or(format!("--rotate {r:?} is not 0 to 359"))).transpose()?;
+    let rotation = rotation(&mut args)?;
     let side = args.option("side");
     let schematic = args.flag("schematic");
     args.finish()?;
